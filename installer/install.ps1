@@ -40,6 +40,8 @@ param(
     [ValidateSet('none','reuse','bolttagu-2d','later')][string]$ExternalOverlayMode = 'none',
     [string]$ExternalOverlayComponents = '',
     [ValidateSet('yes','no')][string]$ExternalOverlaySdk = 'no',
+    # 05_config: 소스 브리지 대신 설치된 onedir 브리지를 Claude/Codex 설정에 등록한다.
+    [switch]$PreferInstalledBridge,
     [switch]$NoStart
 )
 

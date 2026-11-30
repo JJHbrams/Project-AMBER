@@ -140,16 +140,25 @@ def test_set_engram_joint_startup_does_not_throw_when_startup_is_unresolved(mode
         host_exe.write_bytes(b"not a real exe, existence is all that's checked")
         state_dir.mkdir()
         external_root.mkdir()
+        # The Run value is registered even when the Startup folder cannot be resolved,
+        # so point it at a throw-away key instead of the real HKCU Run.
+        run_key = "HKCU:\\Software\\EngramJointStartupTests\\" + uuid.uuid4().hex
 
         script = (
             "$ErrorActionPreference = 'Stop'; "
             f". '{JOINT_STARTUP}'; "
             "$env:ENGRAM_TEST_FORCE_EMPTY_KNOWNFOLDER = 'Startup'; "
-            f"Set-EngramJointStartup -Mode {mode} -HostExecutable '{host_exe}' "
+            f"$env:ENGRAM_TEST_RUN_KEY = '{run_key}'; "
+            f"Set-EngramJointStartup -Mode {mode} -HostExecutable '{host_exe}' -HostOnly "
             f"-StateDirectory '{state_dir}' -ExternalRoot '{external_root}'; "
             "Write-Output 'NO_THROW'"
         )
-        result = _run_ps(script)
+        try:
+            result = _run_ps(script)
+        finally:
+            subprocess.run([_powershell(), "-NoProfile", "-Command",
+                            f"Remove-Item -LiteralPath '{run_key}' -Recurse -Force -ErrorAction SilentlyContinue"],
+                           capture_output=True)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "NO_THROW" in result.stdout
 
@@ -195,6 +204,8 @@ def test_configure_ps1_completes_with_exit_0_when_startup_and_programs_are_unres
         env["APPDATA"] = str(profile_dir / "AppData" / "Roaming")
         env["LOCALAPPDATA"] = str(profile_dir / "AppData" / "Local")
         env["ENGRAM_TEST_FORCE_EMPTY_KNOWNFOLDER"] = "Startup,Programs"
+        run_key = "HKCU:\\Software\\EngramJointStartupTests\\" + uuid.uuid4().hex
+        env["ENGRAM_TEST_RUN_KEY"] = run_key
 
         result = subprocess.run(
             [_powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -206,6 +217,9 @@ def test_configure_ps1_completes_with_exit_0_when_startup_and_programs_are_unres
             capture_output=True, encoding="utf-8", errors="replace",
             timeout=180, env=env,
         )
+        subprocess.run([_powershell(), "-NoProfile", "-Command",
+                        f"Remove-Item -LiteralPath '{run_key}' -Recurse -Force -ErrorAction SilentlyContinue"],
+                       capture_output=True)
 
         assert result.returncode == 0, (
             "configure.ps1 must complete (exit 0) even when Startup/Programs "

@@ -4,6 +4,55 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+## [1.5.30] — 2026-11-30
+
+Includes the 1.5.28 and 1.5.29 fixes, which were not released here separately.
+
+### Fixed
+
+- **Semantic processing (graph and embeddings) froze the MCP server (#18).** The first semantic
+  call after a restart opened the 3.3 GB Kuzu graph and the embedding model on the event loop and
+  stopped every request, `/health` included, for up to 181 s. A separate `semantic-worker` process
+  now owns the graph, embeddings, KG→Kuzu sync and episode sync. The MCP server never opens the
+  graph and answers `semantic_not_ready` at once while the worker loads; note writes still succeed
+  and are marked `semantic: pending`. `get_context` drops its semantic part after a 2.5 s budget
+  and shows `[semantic: 준비 중]`. A restarted MCP server adopts the running worker. An OS lock
+  file keeps Kuzu to a single owner.
+- **Sessions never closed (#13).** 1,405 sessions were opened in 30 days and one was closed. A
+  session idle for 8 hours (1 hour if empty) now closes without reflection and records
+  `close_reason`; a conversation that resumes continues in a new session linked by
+  `continued_from_session_id`.
+- **Two bridge processes and a 50 MB temp unpack per client session.** The MCP bridge is an onedir
+  build under `{app}\bridge\<version>\`: one process per session and nothing in
+  `%TEMP%\_MEI*` (killed sessions had left 5.5 GB in four days). Setup, uninstall and overlay start
+  remove unused bridge versions and leftover bridge temp folders, never one still in use.
+- **The overlay could start twice at logon.** The Startup shortcut ran about 8 minutes after logon
+  and could run beside a host started by hand. The host now registers in `HKCU\...\Run` and holds a
+  named mutex; a second launch exits, and a restart waits up to 60 s for the old host.
+- **A transcript line that always failed blocked its file.** Capture marks a file stuck in backoff
+  as stale and, after five attempts, skips only a record-specific failure (logged by uuid and line
+  number). Database or disk outages never skip a record.
+- **Post-session sync had not finished since 2026-09-15** (1.5.29). Its KG stage re-processed the
+  whole vault on every run and the 240 s watchdog cancelled it; it now uses the incremental
+  `sync_vault` path (2.5–7 s). Sync also runs after an auto-checkpoint and every 6 hours without
+  closing a session (`POST /sync/request`, local only).
+- **Conversation capture used ~10 % of a core** (1.5.29). It stat-ed ~2,370 transcripts every 5 s;
+  it now follows every changed transcript with saved byte offsets and folder change notifications,
+  and picks up lines written while the overlay was off.
+- **User prompts from Orca and the Claude desktop app (SDK) were not stored** (1.5.28), so new
+  sessions had zero user turns and never auto-checkpointed. Text-block prompts are recognized, a
+  recovery tool rebuilds missing turns from transcripts, and `messages.source_uuid` stops restarts
+  from re-storing the same lines.
+- `/health` no longer reads model files from disk on every request, and logs rotate (1.5.28).
+
+### Added
+
+- `scripts/dev/dedupe_messages.py` and `scripts/dev/close_stale_sessions.py`: one-off maintenance
+  with backup, dry-run, apply and verify (watermark and archive FTS consistency included).
+- `~/.engram/bridge-extra-configs.json`: extra MCP config files (for example a development
+  checkout's `.mcp.json`) refreshed to the installed bridge on every install.
+- Stale capture, checkpoint and sync show in `/health` and as log warnings.
+
 ## [1.5.27] — 2026-11-26
 
 Includes the 1.5.26 fixes, which were not released here separately.

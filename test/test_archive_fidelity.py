@@ -190,5 +190,70 @@ class ActiveTranscriptScopeTests(unittest.TestCase):
         self.assertIsNone(find_active_transcript_any(Path(tempfile.mkdtemp())))
 
 
+class ListContentFixtureTests(unittest.TestCase):
+    """블록 목록 content(SDK/Orca/데스크톱 앱)가 아카이브 판정에도 같은 규칙으로 들어온다."""
+
+    def test_sdk_list_content_is_a_record_with_uuid_and_ts(self):
+        obj = {
+            "type": "user", "uuid": "u-list", "timestamp": "2026-11-20T01:02:03.000Z",
+            "sessionId": "sess-1", "promptSource": "sdk", "cwd": "C:/work",
+            "message": {"content": [{"type": "text", "text": "목록 입력"}]},
+        }
+        rec = extract_turn_record(json.dumps(obj))
+        self.assertEqual((rec["role"], rec["text"], rec["uuid"]), ("user", "목록 입력", "u-list"))
+        self.assertEqual(rec["session_uuid"], "sess-1")
+
+    def test_list_with_tool_result_is_not_a_record(self):
+        obj = {
+            "type": "user", "uuid": "u-tr", "sessionId": "s", "promptSource": "sdk",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": "x"}]},
+        }
+        self.assertIsNone(extract_turn_record(json.dumps(obj)))
+
+
+class ScrollOrderTests(unittest.TestCase):
+    """scroll 은 적재 순서(id)가 아니라 발화 시각(ts, id) 순서를 따른다."""
+
+    def setUp(self):
+        from core.storage.archive import scroll_turns
+
+        self.scroll = scroll_turns
+        self.dir = Path(tempfile.mkdtemp())
+        initialize_archive(self.dir)
+
+    def _add(self, text, ts, uuid):
+        return append_turn(7, "user", text, scope_key="s", db_dir=self.dir, source_uuid=uuid, ts=ts)
+
+    def test_late_inserted_earlier_turn_comes_first(self):
+        # 복구로 뒤늦게 들어온 질문(id 가 크지만 시각은 가장 이르다).
+        a2 = self._add("둘째", "2026-11-20 10:02:00", "a2")
+        a3 = self._add("셋째", "2026-11-20 10:03:00", "a3")
+        a1 = self._add("첫째", "2026-11-20 10:01:00", "a1")
+        self.assertGreater(a1, a3)
+        got = self.scroll(a2, before=3, after=3, db_dir=self.dir)
+        self.assertEqual([t["content"] for t in got], ["첫째", "둘째", "셋째"])
+
+    def test_equal_ts_falls_back_to_id(self):
+        ids = [self._add("동시 %d" % i, "2026-11-20 10:00:00", "e%d" % i) for i in range(3)]
+        got = self.scroll(ids[1], before=1, after=1, db_dir=self.dir)
+        self.assertEqual([t["id"] for t in got], ids)
+
+    def test_session_ts_index_exists_and_ids_are_not_rewritten(self):
+        conn = sqlite3.connect(str(get_archive_path(self.dir)))
+        try:
+            names = {r[1] for r in conn.execute("PRAGMA index_list(turns)")}
+        finally:
+            conn.close()
+        self.assertIn("idx_turns_session_ts", names)
+        first = self._add("하나", "2026-11-20 10:00:00", "k1")
+        self.assertEqual(first, 1)
+        initialize_archive(self.dir)  # 재초기화가 id 를 건드리지 않는다
+        conn = sqlite3.connect(str(get_archive_path(self.dir)))
+        try:
+            self.assertEqual(conn.execute("SELECT id FROM turns WHERE source_uuid='k1'").fetchone()[0], 1)
+        finally:
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

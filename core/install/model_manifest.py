@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -288,6 +289,109 @@ def check_bundled_model(model_dir: Path, expected_model_id: str | None = None) -
                 f"(expected {sizes[name]}, found {actual})"
             )
     return True, "complete"
+
+
+# -- bundled model check cache -------------------------------------------------
+# check_bundled_model hashes the manifest and stats every payload file.  /health
+# runs on the event loop, so it only reads this cache; the real check runs on a
+# daemon thread (prime/schedule) or in the loader worker thread.
+_BUNDLE_CACHE_LOCK = threading.Lock()
+_BUNDLE_CACHE: dict[tuple[str, str | None], dict[str, Any]] = {}
+_BUNDLE_INFLIGHT: set[tuple[str, str | None]] = set()
+_BUNDLE_COUNT = 0
+_BUNDLE_PRIMED = False
+
+
+def _bundle_key(model_dir: Path, model_id: str | None) -> tuple[str, str | None]:
+    return (str(model_dir), model_id)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _record_bundle_check(key: tuple[str, str | None], valid: bool, reason: str) -> None:
+    global _BUNDLE_COUNT
+    with _BUNDLE_CACHE_LOCK:
+        _BUNDLE_CACHE[key] = {"valid": valid, "reason": reason, "checked_at": _now_iso()}
+        _BUNDLE_COUNT += 1
+
+
+def run_bundled_model_check(model_dir: Path, expected_model_id: str | None = None) -> tuple[bool, str]:
+    """Run the real check (blocking IO) and record the result in the cache."""
+    valid, reason = check_bundled_model(model_dir, expected_model_id)
+    _record_bundle_check(_bundle_key(model_dir, expected_model_id), valid, reason)
+    return valid, reason
+
+
+def cached_bundled_model_check(
+    model_dir: Path, expected_model_id: str | None = None
+) -> tuple[bool, str] | None:
+    """Cached result, or None while it is not known yet.  Never touches the disk."""
+    with _BUNDLE_CACHE_LOCK:
+        entry = _BUNDLE_CACHE.get(_bundle_key(model_dir, expected_model_id))
+    return None if entry is None else (entry["valid"], entry["reason"])
+
+
+def schedule_bundled_model_check(model_dir: Path, expected_model_id: str | None = None) -> bool:
+    """Start one daemon-thread check for this key unless cached or in flight."""
+    key = _bundle_key(model_dir, expected_model_id)
+    with _BUNDLE_CACHE_LOCK:
+        if key in _BUNDLE_CACHE or key in _BUNDLE_INFLIGHT:
+            return False
+        _BUNDLE_INFLIGHT.add(key)
+
+    def _worker() -> None:
+        try:
+            run_bundled_model_check(model_dir, expected_model_id)
+        except Exception:  # noqa: BLE001 - never leave the state "checking" forever
+            _record_bundle_check(key, False, "bundled embedding model check crashed")
+        finally:
+            with _BUNDLE_CACHE_LOCK:
+                _BUNDLE_INFLIGHT.discard(key)
+
+    threading.Thread(target=_worker, name="engram-bundle-check", daemon=True).start()
+    return True
+
+
+def frozen_bundled_model_dir() -> Path:
+    return Path(getattr(sys, "_MEIPASS", "")) / "resource" / "embedding-model"
+
+
+def prime_bundled_model_check() -> bool:
+    """Warm the cache once on a daemon thread; frozen builds only."""
+    global _BUNDLE_PRIMED
+    if not getattr(sys, "frozen", False):
+        return False
+    with _BUNDLE_CACHE_LOCK:
+        if _BUNDLE_PRIMED:
+            return False
+        _BUNDLE_PRIMED = True
+    schedule_bundled_model_check(frozen_bundled_model_dir(), None)
+    return True
+
+
+def bundled_model_check_summary() -> dict[str, Any]:
+    """{state, checked_at, count} for /health; reads the cache only."""
+    with _BUNDLE_CACHE_LOCK:
+        count = _BUNDLE_COUNT
+        entries = list(_BUNDLE_CACHE.values())
+    if not entries:
+        state = "checking" if getattr(sys, "frozen", False) else "not_applicable"
+        return {"state": state, "checked_at": "", "count": count}
+    latest = max(entries, key=lambda item: item["checked_at"])
+    state = "valid" if all(item["valid"] for item in entries) else "invalid"
+    return {"state": state, "checked_at": latest["checked_at"], "count": count}
+
+
+def reset_bundled_model_check_cache() -> None:
+    """Test hook: forget every cached result and the one-shot prime flag."""
+    global _BUNDLE_COUNT, _BUNDLE_PRIMED
+    with _BUNDLE_CACHE_LOCK:
+        _BUNDLE_CACHE.clear()
+        _BUNDLE_INFLIGHT.clear()
+        _BUNDLE_COUNT = 0
+        _BUNDLE_PRIMED = False
 
 
 def default_model_cache_root() -> Path:

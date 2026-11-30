@@ -33,11 +33,18 @@ TARGET_FILES = [
     "core/integrations/mcp_presence.py",
     "core/integrations/project_metadata.py",
     "core/integrations/mcp_tool_runtime.py",
+    "core/context/context_builder.py",
+    "core/graph/semantic/client.py",
 ]
 # 기준선 항목 수의 상한(래칫). 빚을 갚을 때마다 낮춘다. 올리지 않는다.
-MAX_BASELINE_ENTRIES = 30
+MAX_BASELINE_ENTRIES = 10
 
-_LAST_NAME_BLOCKING = {"get_semantic_graph", "get_kg", "_get_kg", "get_connection", "initialize_db"}
+_LAST_NAME_BLOCKING = {
+    "get_semantic_graph", "get_kg", "_get_kg", "get_connection", "initialize_db",
+    # 시맨틱 워커 클라이언트의 동기 메서드(일반 스레드용). async 본문에서 직접 부르면 루프를 막는다.
+    "call_sync", "upsert_node_sync", "upsert_episode_sync", "episode_novelty_sync", "sync_kg_sync",
+    "memories_scan_sync", "episode_sync_sync", "search_memory_hits_sync", "wait_ready_sync", "cancel_sync",
+}
 _EXACT_BLOCKING = {
     "sqlite3.connect", "time.sleep", "os.system",
     "subprocess.run", "subprocess.call", "subprocess.check_output",
@@ -313,10 +320,23 @@ def test_baseline_size_never_grows():
     )
 
 
-def test_get_semantic_graph_direct_calls_are_detected():
+def test_front_never_calls_get_semantic_graph():
+    """이슈 #18: MCP 프런트는 그래프를 열지 않는다. 스캐너가 탐지하는 직접 호출도 0 이어야 한다."""
     current = scan_repo()
     n = sum(c for (f, fn, t), c in current.items() if t == "get_semantic_graph")
-    assert n > 0, "get_semantic_graph 직접 호출이 하나도 탐지되지 않았습니다(스캐너 점검 필요)."
+    assert n == 0, "async 본문이 get_semantic_graph 를 직접 부릅니다 - 시맨틱 워커 클라이언트를 쓰세요."
+    for rel in ("mcp_server.py", "core/context/context_builder.py", "core/graph/semantic/client.py"):
+        assert "get_semantic_graph" not in (ROOT / rel).read_text(encoding="utf-8"), rel
+
+
+def test_sync_client_methods_are_flagged_when_called_from_async_code():
+    src = (
+        "async def f(client):\n"
+        "    client.sync_kg_sync()\n"
+        "    client.upsert_node_sync(a=1)\n"
+    )
+    got = scan_source(src, "m.py")
+    assert got[("m.py", "f", "sync_kg_sync")] == 1 and got[("m.py", "f", "upsert_node_sync")] == 1
 
 
 # -- 테스트: 스캐너 자체 --------------------------------------------------------

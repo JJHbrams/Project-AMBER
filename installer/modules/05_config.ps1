@@ -137,8 +137,39 @@ if ($AntigravityCmdDetected) {
 Write-Step "MCP recovery bridge (Claude and Codex)"
 $BridgeLauncher = Join-Path $ProjectRoot 'scripts/engram_mcp_bridge.py'
 $BridgeDiscovery = Join-Path $env:USERPROFILE '.engram/overlay-state-api-v1.json'
-& $PythonExe $BridgeLauncher --install --auto-home --command $PythonExe `
-    "--arg=-u" "--arg=$BridgeLauncher" "--arg=--upstream-url" "--arg=http://127.0.0.1:$MCP_HTTP_PORT/mcp" `
+# 기본은 소스 브리지(python scripts/engram_mcp_bridge.py)다. 이건 에이전트 창과 함께 죽고
+# 한글 인자에서 stdin 디코딩 오류가 난 적이 있다. -PreferInstalledBridge 면 setup.exe 로 설치된
+# onedir 브리지({app}\bridge\<version>\)를 등록한다. 설치본이 없으면 소스 브리지로 남는다.
+$BridgeRunner = $PythonExe
+$BridgeRunnerLead = @($BridgeLauncher)
+$BridgeCommand = $PythonExe
+$BridgeLeadArgs = @("--arg=-u", "--arg=$BridgeLauncher")
+if ($PreferInstalledBridge) {
+    $installedBridge = $null
+    $installedRoots = @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\EngramOverlay'),
+        (Join-Path $env:ProgramFiles 'EngramOverlay')
+    )
+    foreach ($installedRoot in $installedRoots) {
+        $bridgeRoot = Join-Path $installedRoot 'bridge'
+        if (-not (Test-Path -LiteralPath $bridgeRoot -PathType Container)) { continue }
+        $newest = Get-ChildItem -LiteralPath $bridgeRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'engram-mcp-bridge.exe') -PathType Leaf } |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($newest) { $installedBridge = Join-Path $newest.FullName 'engram-mcp-bridge.exe'; break }
+    }
+    if ($installedBridge) {
+        $BridgeRunner = $installedBridge
+        $BridgeRunnerLead = @()
+        $BridgeCommand = $installedBridge
+        $BridgeLeadArgs = @()
+        Write-Ok "Installed bridge registered instead of the source bridge: $installedBridge"
+    } else {
+        Write-Warn "-PreferInstalledBridge: no installed bridge found; keeping the source bridge."
+    }
+}
+& $BridgeRunner @BridgeRunnerLead --install --auto-home --command $BridgeCommand `
+    @BridgeLeadArgs "--arg=--upstream-url" "--arg=http://127.0.0.1:$MCP_HTTP_PORT/mcp" `
     "--arg=--state-url" "--arg=http://127.0.0.1:17384/state/mcp/events" `
     "--arg=--discovery-file" "--arg=$BridgeDiscovery"
 if ($LASTEXITCODE -ne 0) { throw 'MCP bridge registration failed; original configuration was retained for the failing file.' }
@@ -184,8 +215,8 @@ Write-Ok $VscodeGlobalMcpPath
 # Project Claude config can shadow the global entry; merge only Engram.
 Write-Step "MCP recovery bridge (project Claude config)"
 $ProjectMcpPath = Join-Path $ProjectRoot '.mcp.json'
-& $PythonExe $BridgeLauncher --install --claude-config $ProjectMcpPath --command $PythonExe `
-    "--arg=-u" "--arg=$BridgeLauncher" "--arg=--upstream-url" "--arg=http://127.0.0.1:$MCP_HTTP_PORT/mcp" `
+& $BridgeRunner @BridgeRunnerLead --install --claude-config $ProjectMcpPath --command $BridgeCommand `
+    @BridgeLeadArgs "--arg=--upstream-url" "--arg=http://127.0.0.1:$MCP_HTTP_PORT/mcp" `
     "--arg=--state-url" "--arg=http://127.0.0.1:17384/state/mcp/events" `
     "--arg=--discovery-file" "--arg=$BridgeDiscovery"
 if ($LASTEXITCODE -ne 0) { throw 'Project MCP bridge registration failed.' }

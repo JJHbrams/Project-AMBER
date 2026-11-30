@@ -14,6 +14,7 @@ function Get-EngramInstallerInputFiles([string]$Root, [string]$DistDir) {
         "installer\engram-overlay.iss",
         "installer\configure.ps1",
         "installer\stop-engram-processes.ps1",
+        "installer\sidestep-engram-bridge.ps1",
         "installer\joint-startup.ps1",
         "installer\external-wheel.ps1",
         "installer\external-overlay.ps1",

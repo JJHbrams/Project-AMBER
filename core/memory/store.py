@@ -223,7 +223,7 @@ def _normalize_source_ts(source_ts: Optional[str]) -> Optional[str]:
 
 def save_message(session_id: int, role: str, content: str,
                  source_uuid: Optional[str] = None, source_ts: Optional[str] = None,
-                 source_cwd: Optional[str] = None):
+                 source_cwd: Optional[str] = None) -> str:
     """STM 사본과 무손실 아카이브에 함께 기록한다.
 
     source_uuid/source_ts 는 상류(Claude Code transcript)가 주는 줄 고유 id 와
@@ -234,6 +234,9 @@ def save_message(session_id: int, role: str, content: str,
     source_cwd 는 그 턴이 실제로 일어난 디렉터리다. 체크포인트가 구간 전체를
     모아 프로젝트를 판정할 때 쓴다 — overlay 의 고정 workdir 을 쓰면 하루에
     여러 프로젝트를 오가도 전부 한 곳으로 기록된다.
+
+    source_uuid 가 이미 messages 에 있으면(같은 transcript 줄의 재전송) 아무것도
+    쓰지 않고 "duplicate" 를 돌려준다. 정상 저장은 "saved".
     """
     safe_content = sanitize(content, max_length=4000)
     conn = get_connection()
@@ -243,11 +246,14 @@ def save_message(session_id: int, role: str, content: str,
         ).fetchone()
         if not open_row:
             raise ValueError("session is not open")
-        conn.execute(
-            "INSERT INTO messages (session_id, role, content, source_cwd) VALUES (?,?,?,?)",
-            (session_id, role, safe_content, str(source_cwd or "")),
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO messages (session_id, role, content, source_cwd, source_uuid) VALUES (?,?,?,?,?)",
+            (session_id, role, safe_content, str(source_cwd or ""), (source_uuid or None)),
         )
+        inserted = bool(cur.rowcount)
     conn.close()
+    if not inserted:
+        return "duplicate"
 
     # 주입용 사본(messages)은 위에서 4000자로 잘렸다. 되짚기용 원문은 따로 남긴다.
     # 비밀값만 마스킹하고 길이는 건드리지 않는다 — 요약이 버린 디테일을 복구할
@@ -263,6 +269,165 @@ def save_message(session_id: int, role: str, content: str,
         ts=_normalize_source_ts(source_ts),
         project_key=resolve_project_tag(source_cwd),
     )
+    return "saved"
+
+
+def _rec_field(rec: Dict[str, Any], *names: str) -> str:
+    for n in names:
+        v = rec.get(n)
+        if v:
+            return str(v)
+    return ""
+
+
+def save_messages_batch(records: List[Dict[str, Any]], scope_key: Optional[str] = None) -> Dict[str, int]:
+    """transcript 레코드 여러 개를 한 번에 STM 과 아카이브에 적재한다.
+
+    save_message 를 줄마다 부르면 줄마다 연결·트랜잭션·세션 확인이 생긴다. 여기서는
+    native 세션 resolve 를 대화당 1회로 줄이고, engram.db 쓰기를 BEGIN IMMEDIATE 한
+    트랜잭션 하나로, 아카이브 쓰기를 또 하나로 묶는다. 변환은 save_message 와 같다 —
+    messages 는 sanitize(4000), 아카이브는 redact 만 한 원문(transcript_recovery 의
+    live_message_text 와 일치해야 복구 비교가 어긋나지 않는다).
+
+    레코드 키는 extract_turn_record 형태(role, text, uuid, timestamp, session_uuid, cwd)이며
+    save 인자 이름(content, source_uuid, source_ts, source_cwd, native_session_id)도 받는다.
+
+    반환: {"saved", "duplicate", "skipped_permanent"}.
+      skipped_permanent — 세션을 정할 수 없거나 닫혀서 재resolve 후에도 못 쓰는 레코드.
+        다시 시도해도 같은 결과라 호출자는 전진해도 된다.
+    sqlite OperationalError(locked)·IO 오류·아카이브 실패는 예외로 올린다(일시 오류).
+    messages 가 이미 커밋된 뒤 아카이브가 실패해도 재시도하면 messages 는 전부
+    duplicate 이지만 아카이브는 source_uuid 가 있는 행을 전부 다시 INSERT OR IGNORE 하므로
+    유실이 메워진다.
+    """
+    result = {"saved": 0, "duplicate": 0, "skipped_permanent": 0}
+    if not records:
+        return result
+    scope = _normalize_scope_key(scope_key)
+
+    # 1) 세션 resolve — 대화(native)별 1회. native 가 없는 레코드는 scope 최신 세션.
+    def _native_of(rec: Dict[str, Any]) -> str:
+        return _rec_field(rec, "native_session_id", "session_uuid").strip()
+
+    session_for: Dict[str, Optional[int]] = {}
+
+    def _resolve(native: str) -> Optional[int]:
+        if native:
+            sid = resolve_session_id_by_native(native, scope)
+            if sid is not None:
+                return sid
+        return resolve_session_id_by_scope(scope)
+
+    for rec in records:
+        native = _native_of(rec)
+        if native not in session_for:
+            session_for[native] = _resolve(native)
+
+    tag_cache: Dict[str, str] = {}
+
+    def _tag(cwd: str) -> str:
+        if cwd not in tag_cache:
+            tag_cache[cwd] = resolve_project_tag(cwd or None)
+        return tag_cache[cwd]
+
+    # 2) engram.db 한 트랜잭션. 닫힌 세션을 만나면 롤백하고 해당 native 만 재resolve 해 1회 재시도.
+    attempts = 2
+    archive_rows: List[tuple] = []
+    for attempt in range(attempts):
+        result = {"saved": 0, "duplicate": 0, "skipped_permanent": 0}
+        archive_rows = []
+        closed_natives: "set[str]" = set()
+        conn = get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            open_scope: Dict[int, Optional[str]] = {}
+            for rec in records:
+                native = _native_of(rec)
+                sid = session_for.get(native)
+                if sid is None:
+                    result["skipped_permanent"] += 1
+                    continue
+                if sid not in open_scope:
+                    row = conn.execute(
+                        "SELECT scope_key FROM sessions WHERE id=? AND ended_at IS NULL", (sid,)
+                    ).fetchone()
+                    open_scope[sid] = str(row["scope_key"] or "") if row else None
+                if open_scope[sid] is None:
+                    closed_natives.add(native)
+                    continue
+                role = str(rec.get("role") or "user")
+                text = _rec_field(rec, "text", "content")
+                source_uuid = _rec_field(rec, "uuid", "source_uuid") or None
+                source_ts = _rec_field(rec, "timestamp", "source_ts") or None
+                cwd = _rec_field(rec, "cwd", "source_cwd")
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO messages (session_id, role, content, source_cwd, source_uuid) VALUES (?,?,?,?,?)",
+                    (sid, role, sanitize(text, max_length=4000), cwd, source_uuid),
+                )
+                inserted = bool(cur.rowcount)
+                result["saved" if inserted else "duplicate"] += 1
+                # 새로 저장된 행은 uuid 가 없어도 아카이브에 싣는다(save_message 와 같다).
+                # 중복이어도 uuid 가 있으면 싣는다 — 앞선 시도에서 아카이브만 실패했을 수 있다.
+                if (inserted or source_uuid) and text and text.strip():
+                    archive_rows.append((
+                        sid, role, redact_secrets(text), open_scope[sid], source_uuid,
+                        _normalize_source_ts(source_ts), _tag(cwd),
+                    ))
+            if closed_natives and attempt + 1 < attempts:
+                conn.execute("ROLLBACK")
+            else:
+                if closed_natives:
+                    # 재resolve 후에도 닫혀 있다 — 영구 오류. 이 레코드들은 건너뛴다.
+                    for rec in records:
+                        if _native_of(rec) in closed_natives:
+                            result["skipped_permanent"] += 1
+                conn.execute("COMMIT")
+                closed_natives = set()
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+        if not closed_natives:
+            break
+        for native in closed_natives:
+            session_for[native] = _resolve(native)
+
+    # 3) 아카이브 한 트랜잭션. 실패는 예외 — 호출자가 재시도하면 위에서 설명한 대로 메워진다.
+    if archive_rows:
+        from core.storage.archive import _ensure_initialized, get_archive_connection
+
+        _ensure_initialized(None)
+        aconn = get_archive_connection(None)
+        try:
+            aconn.execute("BEGIN IMMEDIATE")
+            try:
+                for sid, role, text, scope_of_session, source_uuid, ts, ptag in archive_rows:
+                    if ts:
+                        aconn.execute(
+                            "INSERT OR IGNORE INTO turns (session_id, scope_key, role, content, source_uuid, ts, project_key) "
+                            "VALUES (?,?,?,?,?,?,?)",
+                            (sid, scope_of_session, role, text, source_uuid, ts, ptag),
+                        )
+                    else:
+                        aconn.execute(
+                            "INSERT OR IGNORE INTO turns (session_id, scope_key, role, content, source_uuid, project_key) "
+                            "VALUES (?,?,?,?,?,?)",
+                            (sid, scope_of_session, role, text, source_uuid, ptag),
+                        )
+                aconn.execute("COMMIT")
+            except BaseException:
+                try:
+                    aconn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+        finally:
+            aconn.close()
+    return result
 
 
 def resolve_session_id_by_scope(scope_key: Optional[str]) -> Optional[int]:
@@ -278,6 +443,115 @@ def resolve_session_id_by_scope(scope_key: Optional[str]) -> Optional[int]:
 
 
 _NATIVE_SESSION_LOCK = threading.Lock()
+
+
+def find_open_session_by_native(native_session_id: str) -> Optional[int]:
+    """native id 를 가진 가장 최근 열린 세션 id. 조회 전용."""
+    native = str(native_session_id or "").strip()
+    if not native:
+        return None
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id FROM sessions WHERE native_session_id = ? AND ended_at IS NULL "
+            "ORDER BY started_at DESC, id DESC LIMIT 1",
+            (native,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return int(row["id"]) if row else None
+
+
+def find_last_ended_session_by_native(native_session_id: str, scope_key: Optional[str] = None) -> Optional[int]:
+    """같은 native id·scope 에서 가장 최근에 닫힌 세션 id (이어받을 부모). 없으면 None."""
+    native = str(native_session_id or "").strip()
+    if not native:
+        return None
+    normalized = _normalize_scope_key(scope_key)
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id FROM sessions WHERE native_session_id = ? AND scope_key = ? "
+            "AND ended_at IS NOT NULL ORDER BY ended_at DESC, id DESC LIMIT 1",
+            (native, normalized),
+        ).fetchone()
+    finally:
+        conn.close()
+    return int(row["id"]) if row else None
+
+
+def link_continuation_by_native(session_id: int, native_session_id: str) -> Optional[int]:
+    """새로 만든 세션의 continued_from 을, 같은 대화의 직전 종료 세션으로 채운다(비어 있을 때만).
+
+    bootstrap 처럼 세션을 먼저 만들고 native id 를 나중에 아는 경로가 쓴다.
+    반환: 연결된 부모 id 또는 None.
+    """
+    native = str(native_session_id or "").strip()
+    if not native or not session_id:
+        return None
+    conn = get_connection()
+    try:
+        me = conn.execute(
+            "SELECT scope_key, continued_from_session_id FROM sessions WHERE id=? AND ended_at IS NULL",
+            (session_id,),
+        ).fetchone()
+        if not me or me["continued_from_session_id"] is not None:
+            return None
+        parent = conn.execute(
+            "SELECT id FROM sessions WHERE native_session_id = ? AND scope_key = ? "
+            "AND ended_at IS NOT NULL AND id <> ? ORDER BY ended_at DESC, id DESC LIMIT 1",
+            (native, me["scope_key"], session_id),
+        ).fetchone()
+        if not parent:
+            return None
+        with conn:
+            conn.execute(
+                "UPDATE sessions SET continued_from_session_id=? WHERE id=? "
+                "AND ended_at IS NULL AND continued_from_session_id IS NULL",
+                (int(parent["id"]), session_id),
+            )
+        return int(parent["id"])
+    finally:
+        conn.close()
+
+
+def close_idle_session(
+    session_id: int, reason: str, ended_at: Optional[str] = None, cutoff: Optional[str] = None
+) -> bool:
+    """유휴/정리 종료. 요약·일일노트·reflection 없이 ended_at 과 close_reason 만 기록한다.
+
+    close_session 과 분리된 이유: 수천 개를 한꺼번에 닫을 때 부작용(노트/LLM 호출)이 없어야 한다.
+    이미 닫힌 세션이면 아무것도 바꾸지 않고 False.
+    ended_at 은 'YYYY-MM-DD HH:MM:SS'(localtime) — 없으면 지금.
+    cutoff('YYYY-MM-DD HH:MM:SS') 를 주면 같은 UPDATE 안에서 마지막 활동(MAX(messages.timestamp),
+    없으면 started_at)이 cutoff 이하일 때만 닫는다 - 후보 조회와 UPDATE 사이에 메시지가 들어온
+    세션을 닫지 않기 위해서다.
+    """
+    guard = ""
+    params: list = []
+    if cutoff:
+        guard = (
+            " AND COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = sessions.id), "
+            "sessions.started_at) <= ?"
+        )
+        params.append(str(cutoff))
+    conn = get_connection()
+    try:
+        with conn:
+            if ended_at:
+                cur = conn.execute(
+                    "UPDATE sessions SET ended_at=?, close_reason=? WHERE id=? AND ended_at IS NULL" + guard,
+                    (str(ended_at), str(reason or ""), int(session_id), *params),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE sessions SET ended_at=datetime('now','localtime'), close_reason=? "
+                    "WHERE id=? AND ended_at IS NULL" + guard,
+                    (str(reason or ""), int(session_id), *params),
+                )
+            return cur.rowcount == 1
+    finally:
+        conn.close()
 
 
 def resolve_session_id_by_native(
@@ -313,7 +587,12 @@ def resolve_session_id_by_native(
         if row:
             return int(row["id"])
 
-        session_id = create_session(scope_key=normalized, project_keys=project_keys)
+        # 닫힌 같은 대화가 있으면 그 뒤를 잇는 새 세션이다. 되살리지(ended_at→NULL) 않는다.
+        session_id = create_session(
+            scope_key=normalized,
+            project_keys=project_keys,
+            continued_from_session_id=find_last_ended_session_by_native(native, normalized),
+        )
         conn = get_connection()
         try:
             with conn:
@@ -390,24 +669,28 @@ def save_memory(
 
 
 def _async_upsert_episode(episode_id: str, content: str, keywords: str, session_id: str, provider: str = "", model: str = ""):
-    """백그라운드 스레드(_embed_executor, 이벤트 루프 없음)에서 EpisodeNode를 KuzuDB에 upsert한다."""
-    try:
-        # core.graph.semantic 패키지는 stm_promoter ↔ store 순환이 있어 지연 import 유지.
-        from core.graph.semantic import get_semantic_graph, run_sg_coro
+    """백그라운드 스레드(_embed_executor)에서 EpisodeNode 업서트를 시맨틱 워커 큐에 넣는다.
 
-        sg = get_semantic_graph()
-        if sg.enabled:
-            run_sg_coro(
-                sg.upsert_episode(
-                    episode_id=episode_id,
-                    content=content,
-                    keywords=keywords,
-                    session_id=session_id,
-                    created_at=datetime.now(tz=timezone.utc).isoformat(),
-                )
-            )
+    Kuzu 는 워커만 연다. 워커가 준비 전이거나 큐가 가득 차면 조용히 건너뛴다 — 에피소드는
+    SQLite 에 이미 저장됐고, 워커의 드리프트 스캔(missing_ids)이 나중에 채운다."""
+    try:
+        _semantic_client().upsert_episode_sync(
+            episode_id=episode_id,
+            content=content,
+            keywords=keywords,
+            session_id=session_id,
+            created_at=datetime.now(tz=timezone.utc).isoformat(),
+        )
     except Exception:
         pass
+
+
+def _semantic_client():
+    """Semantic worker client. A function so tests can substitute it."""
+    # core.graph.semantic 패키지는 stm_promoter ↔ store 순환이 있어 지연 import 유지.
+    from core.graph.semantic.client import get_semantic_client
+
+    return get_semantic_client()
 
 
 _FRONTMATTER_PROJECT_RE = re.compile(r"(?mi)^project:\s*(.+?)\s*$")
@@ -604,15 +887,27 @@ async def search_memory_hits(
     semantic_threshold: Optional[float] = None,
     semantic_graph: Any = None,
 ) -> list[dict]:
-    """EpisodeNode 검색 결과를 오염 필터와 프로젝트 일치도로 재순위화한다."""
+    """EpisodeNode 검색 결과를 오염 필터와 프로젝트 일치도로 재순위화한다.
+
+    semantic_graph 를 주면 그 그래프(워커 프로세스 안, 또는 테스트)에서 직접 검색한다.
+    주지 않으면 MCP 쪽이므로 워커에 위임하고, 워커가 준비 전이면 즉시 빈 목록을 돌려준다
+    (호출부가 키워드 경로로 폴백한다)."""
+    if query and semantic_graph is None:
+        try:
+            return await _semantic_client().search_memory_hits(
+                query=query,
+                limit=limit,
+                max_age_days=max_age_days,
+                project_key=project_key,
+                query_vec=query_vec,
+                min_score=min_score,
+                semantic_threshold=semantic_threshold,
+            )
+        except Exception:
+            return []
     if query:
         try:
-            if semantic_graph is None:
-                from core.graph.semantic import get_semantic_graph
-
-                sg = get_semantic_graph()
-            else:
-                sg = semantic_graph
+            sg = semantic_graph
             if sg.enabled:
                 configured_threshold = float(get_cfg_value("memory.long_term.semantic_threshold", 0.25))
                 threshold = (
@@ -666,6 +961,11 @@ async def search_memories(
             pass
 
     # 2. Keyword fallback (SQLite)
+    return search_memories_keyword(query, limit=limit, project_key=project_key)
+
+
+def search_memories_keyword(query: str, limit: int = 5, project_key: str = "") -> List[str]:
+    """SQLite 키워드 겹침 검색. 시맨틱 워커가 준비 전이거나 결과가 없을 때의 경로다."""
     query_words = _retrieval_tokens(query)
     conn = get_connection()
     rows = conn.execute("SELECT content, keywords FROM memories ORDER BY created_at DESC LIMIT 200").fetchall()

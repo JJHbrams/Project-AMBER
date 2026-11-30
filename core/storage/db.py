@@ -408,6 +408,13 @@ def initialize_db(db_dir: "str | Path | None" = None):
         # 프로젝트로 기록됐다. 사실은 transcript 에 줄마다 있고, 캡처가 여기로
         # 실어 나른다. 상류가 못 주면 빈 문자열.
         _add_column_if_missing(conn, "messages", "source_cwd", "TEXT NOT NULL DEFAULT ''")
+        # transcript 줄 고유 id. 같은 줄이 두 번 들어오지 않게 하는 멱등 키다.
+        # 상류가 못 주면 NULL/빈 문자열이고, 그 행들은 UNIQUE 대상에서 빠진다.
+        _add_column_if_missing(conn, "messages", "source_uuid", "TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_source_uuid "
+            "ON messages(source_uuid) WHERE source_uuid IS NOT NULL AND source_uuid <> ''"
+        )
         # engram 세션을 LLM 대화 단위로 묶기 위한 키. 없으면 scope 안의 모든
         # 대화가 세션 하나에 뭉쳐서, 체크포인트도 프로젝트도 하나로 합쳐진다.
         _add_column_if_missing(conn, "sessions", "native_session_id", "TEXT NOT NULL DEFAULT ''")
@@ -415,6 +422,8 @@ def initialize_db(db_dir: "str | Path | None" = None):
             "CREATE INDEX IF NOT EXISTS idx_sessions_native_open "
             "ON sessions(native_session_id, ended_at)"
         )
+        # 세션이 왜 닫혔는지('' = 기존 방식의 명시/자동 종료, 'idle', 'maintenance_stale').
+        _add_column_if_missing(conn, "sessions", "close_reason", "TEXT DEFAULT ''")
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS session_checkpoints (

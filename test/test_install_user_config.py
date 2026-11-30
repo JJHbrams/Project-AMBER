@@ -105,10 +105,14 @@ session:
         self.assertIn('Engram Overlay.lnk', shortcuts)
         self.assertIn('"AMBER (ENGRAM)"', shortcuts)
         startup = (ROOT / "installer" / "joint-startup.ps1").read_text(encoding="utf-8-sig")
-        self.assertIn("'AMBER (ENGRAM) ' + [char]0x2014 + ' Auto Start'", startup)
+        # The host is registered in HKCU Run (Windows skipped the Startup folder on
+        # 2026-11-30); the AMBER .lnk is now only migrated away.
+        self.assertIn("$script:EngramHostRunName = 'AMBER (ENGRAM) Host'", startup)
+        self.assertIn("'AMBER (ENGRAM).lnk'", startup)
         self.assertIn('_STARTUP_LINK = _STARTUP_DIR / "AMBER (ENGRAM).lnk"', settings)
         self.assertIn('_LEGACY_STARTUP_LINK = _STARTUP_DIR / "engram-overlay.lnk"', settings)
-        self.assertIn("AMBER (ENGRAM) \\u2014 Auto Start", settings)
+        # The settings window writes the same Run value name (the .lnk is only removed/migrated).
+        self.assertIn('_HOST_RUN_NAME = "AMBER (ENGRAM) Host"', settings)
 
     def test_configure_waits_for_every_frozen_installer_role_exit_code(self):
         configure = (ROOT / "installer" / "configure.ps1").read_text(encoding="utf-8-sig")

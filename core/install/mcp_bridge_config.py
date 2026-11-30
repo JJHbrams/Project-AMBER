@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import glob
 from datetime import date, datetime, time
 import json
 import os
@@ -26,6 +27,7 @@ def _write(path, before, after):
     path.parent.mkdir(parents=True, exist_ok=True)
     if _read(path) != before:
         raise RuntimeError('configuration changed during preparation')
+    backup = None
     if path.exists():
         backup = path.with_name(path.name + '.engram-bridge-backup-' + uuid.uuid4().hex)
         with backup.open('xb') as f:
@@ -42,7 +44,20 @@ def _write(path, before, after):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+    if backup is not None:
+        _prune_backups(path, backup)
     return True
+
+
+def _prune_backups(path, keep):
+    """Keep only the backup just taken: the bridge path changes on every install, so
+    unbounded per-write copies pile up next to the config file."""
+    for old in path.parent.glob(glob.escape(path.name) + '.engram-bridge-backup-*'):
+        if old != keep:
+            try:
+                old.unlink()
+            except OSError:
+                pass
 
 
 def _entry(old, command, args, *, codex=False, timeout=120):

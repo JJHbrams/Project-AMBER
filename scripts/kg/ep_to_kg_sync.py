@@ -15,6 +15,7 @@ KuzuDB는 단일 writer 제약이 있어 MCP 서버와 동시 사용 불가.
 import argparse
 import asyncio
 import json
+import os
 import sys
 import logging
 from pathlib import Path
@@ -80,6 +81,8 @@ def load_canonical_memory_ids() -> list[str]:
 
 
 async def _main_async(args) -> None:
+    # 독립 실행 도구는 스스로 소유자를 선언한다. 워커가 DB 를 쥐고 있으면 소유 락이 거부한다.
+    os.environ["ENGRAM_SEMANTIC_OWNER"] = "1"
     sg = get_semantic_graph()
 
     if not sg.enabled:

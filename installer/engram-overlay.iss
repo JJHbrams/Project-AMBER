@@ -83,8 +83,13 @@ Source: "external-components.ps1"; Flags: dontcopy
 Source: "stop-engram-processes.ps1"; Flags: dontcopy
 ; 실행 중인 브리지 exe 를 옆으로 비켜 두는 helper (PrepareToInstall 이 Restart Manager 검사 전에 호출)
 Source: "sidestep-engram-bridge.ps1"; Flags: dontcopy
-; frozen 번들 전체 (dist\engram-overlay\*)
-Source: "..\dist\engram-overlay\*"; DestDir: "{app}\dist\engram-overlay"; Flags: recursesubdirs createallsubdirs ignoreversion
+; frozen 번들 전체 (dist\engram-overlay\*). onedir 브리지(bridge\)는 버전 폴더로 따로 설치한다.
+Source: "..\dist\engram-overlay\*"; DestDir: "{app}\dist\engram-overlay"; Excludes: "bridge\*"; Flags: recursesubdirs createallsubdirs ignoreversion
+; onedir 브리지: 설치마다 바뀌는 경로 {app}\bridge\<AppVersion>\ . 열린 클라이언트 세션이 옛 버전
+; 폴더를 계속 쓰므로 새 버전은 다른 폴더에 깔려 잠긴 파일과 부딪히지 않는다. 같은 버전 재설치는
+; bridge.json 이 같으면 복사를 건너뛴다(BridgeCopyNeeded).
+Source: "..\dist\engram-overlay\bridge\bridge.json"; Flags: dontcopy
+Source: "..\dist\engram-overlay\bridge\*"; DestDir: "{app}\bridge\{#AppVersion}"; Flags: recursesubdirs createallsubdirs ignoreversion; Check: BridgeCopyNeeded
 Source: "..\config\overlay.yaml"; DestDir: "{app}\dist\engram-overlay\config"; Flags: ignoreversion
 Source: "..\config\config.yaml"; DestDir: "{app}\dist\engram-overlay\config"; Flags: ignoreversion
 Source: "..\config\clients\copilot.md"; DestDir: "{app}\config\clients"; Flags: ignoreversion
@@ -110,13 +115,21 @@ Source: "addons.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "external-overlay.pin"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "external-overlay.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 
+[InstallDelete]
+; 옛 onefile 브리지. 실행 중이면 PrepareToInstall/ssInstall 의 Sidestep 이 먼저 이름을 바꿔 둔다.
+Type: files; Name: "{app}\dist\engram-overlay\engram-mcp-bridge.exe"
+
 [UninstallDelete]
 Type: files; Name: "{app}\dist\engram-overlay\engram-mcp-bridge.exe.*.old"
+Type: filesandordirs; Name: "{app}\bridge"
 
 [UninstallRun]
 Filename: "powershell.exe"; \
   Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\installer\configure.ps1"" -Uninstall -InstallDir ""{app}"""; \
   Flags: runhidden; RunOnceId: "EngramConfigureUninstall"
+Filename: "powershell.exe"; \
+  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\installer\sidestep-engram-bridge.ps1"" -Action CleanupTemp"; \
+  Flags: runhidden; RunOnceId: "EngramBridgeTempCleanup"
 
 [Code]
 var
@@ -372,6 +385,7 @@ begin
   R := '-InstallDir ' + Q + ExpandConstant('{app}') + Q;
   R := R + ' -DbDir ' + Q + DirPage.Values[0] + Q;
   R := R + ' -WorkDir ' + Q + DirPage.Values[1] + Q;
+  R := R + ' -BridgeVersion "{#AppVersion}"';
   R := R + ' -CliProvider ' + ProviderCode();
   R := R + ' -ExternalOverlayMode none';
   if ExternalOverlayComponentsCode() <> '' then
@@ -464,7 +478,36 @@ begin
   Result := ExpandConstant('{tmp}\engram-bridge-aside.txt');
 end;
 
-{ Action: Sidestep, Restore or Cleanup. Returns the helper exit code, -1 if it could not start. }
+var
+  BridgeCopyDecided: Boolean;
+  BridgeCopyNeededValue: Boolean;
+
+{ 같은 버전 재설치에서 bridge.json(버전+트리 해시)이 같으면 복사를 건너뛴다. 세션이 쓰고 있는
+  파일을 다시 덮어써서 잠금 충돌이 나는 것을 피한다. 한 번만 판정해 모든 파일 항목이 같은 답을 쓴다. }
+function BridgeCopyNeeded(): Boolean;
+var
+  InstalledDir: String;
+  Installed, Staged: AnsiString;  { LoadStringFromFile fills an AnsiString }
+begin
+  if not BridgeCopyDecided then
+  begin
+    BridgeCopyDecided := True;
+    BridgeCopyNeededValue := True;
+    InstalledDir := ExpandConstant('{app}\bridge\{#AppVersion}');
+    ExtractTemporaryFile('bridge.json');
+    if FileExists(InstalledDir + '\engram-mcp-bridge.exe') and DirExists(InstalledDir + '\_internal') and
+       LoadStringFromFile(InstalledDir + '\bridge.json', Installed) and
+       LoadStringFromFile(ExpandConstant('{tmp}\bridge.json'), Staged) and (Installed = Staged) then
+    begin
+      BridgeCopyNeededValue := False;
+      Log('Bridge {#AppVersion} already installed with identical bridge.json; skipping copy.');
+    end;
+  end;
+  Result := BridgeCopyNeededValue;
+end;
+
+{ Action: Sidestep, Restore, Cleanup, CleanupTemp or CleanupBridgeVersions.
+  Returns the helper exit code, -1 if it could not start. }
 function RunBridgeHelper(const Stage, Action: String): Integer;
 var
   ResultCode: Integer;
@@ -475,7 +518,9 @@ begin
   Params := '-NoProfile -ExecutionPolicy Bypass -File "' +
     ExpandConstant('{tmp}\sidestep-engram-bridge.ps1') + '" -Action ' + Action +
     ' -ArtifactDir "' + ExpandConstant('{app}\dist\engram-overlay') + '"' +
-    ' -ManifestPath "' + BridgeManifestPath() + '"';
+    ' -ManifestPath "' + BridgeManifestPath() + '"' +
+    ' -BridgeRoot "' + ExpandConstant('{app}\bridge') + '"' +
+    ' -KeepVersion "{#AppVersion}"';
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params,
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Log(Stage + ': bridge helper (' + Action + ') could not be launched.')
@@ -586,6 +631,10 @@ begin
     end;
     { 어느 세션도 잡고 있지 않은 이전 .old 브리지는 지운다. 잠긴 것은 조용히 남긴다. }
     RunBridgeHelper('ssPostInstall', 'Cleanup');
+    { 현재 버전이 아니고 어느 세션도 쓰지 않는 브리지 버전 폴더, 그리고 옛 onefile 브리지가
+      %TEMP% 에 남긴 _MEI 폴더를 정리한다. 둘 다 실패해도 설치는 성공이다. }
+    RunBridgeHelper('ssPostInstall', 'CleanupBridgeVersions');
+    RunBridgeHelper('ssPostInstall', 'CleanupTemp');
   end;
 end;
 

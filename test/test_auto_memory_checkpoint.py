@@ -184,5 +184,80 @@ class AutoMemoryCheckpointTest(unittest.TestCase):
             self.assertIn("- 다음 작업: 다음 배포", (db_root / "docs" / "daily" / "2026-08-14.md").read_text(encoding="utf-8"))
 
 
+class CheckpointWatermarkGuardTest(unittest.TestCase):
+    """복구 도구가 요약 도중 메시지 id 를 다시 매기면 낡은 워터마크를 기록하면 안 된다."""
+
+    def _open_session(self):
+        from core.memory import store
+        from core.storage import db as storage_db
+
+        storage_db.initialize_db()
+        session_id = store.create_session(scope_key="overlay")
+        conn = storage_db.get_connection()
+        with conn:
+            for role, text in (("user", "q1"), ("assistant", "a1")):
+                conn.execute("INSERT INTO messages (session_id, role, content) VALUES (?,?,?)", (session_id, role, text))
+        conn.close()
+        return session_id
+
+    def _run(self, session_id, during):
+        patches = [
+            patch.object(stm_promoter, "upsert_working_memory"),
+            patch.object(stm_promoter, "maybe_promote", return_value=False),
+            patch.object(stm_promoter, "log_activity"),
+            patch.object(stm_promoter, "append_daily_checkpoint", side_effect=lambda **kw: during() or {}),
+        ]
+        for p_ in patches:
+            p_.start()
+        try:
+            return stm_promoter._checkpoint_open_session_locked(session_id, "overlay", "summary")
+        finally:
+            for p_ in patches:
+                p_.stop()
+
+    def test_stale_watermark_is_rejected_when_rows_were_renumbered(self):
+        from core.storage import db as storage_db
+
+        session_id = self._open_session()
+
+        def renumber():
+            conn = storage_db.get_connection()
+            with conn:
+                old = conn.execute("SELECT role, content FROM messages WHERE session_id=? ORDER BY id", (session_id,)).fetchall()
+                conn.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
+                for r in old:
+                    conn.execute("INSERT INTO messages (session_id, role, content) VALUES (?,?,?)", (session_id, r["role"], r["content"]))
+            conn.close()
+
+        result = self._run(session_id, renumber)
+        self.assertEqual(result["status"], "stale")
+        conn = storage_db.get_connection()
+        self.assertIsNone(conn.execute("SELECT 1 FROM session_checkpoints WHERE session_id=?", (session_id,)).fetchone())
+        claim = conn.execute("SELECT status FROM session_checkpoint_claims WHERE session_id=?", (session_id,)).fetchone()
+        conn.close()
+        self.assertEqual(claim["status"], "failed")
+
+    def test_watermark_never_moves_backwards(self):
+        from core.storage import db as storage_db
+
+        session_id = self._open_session()
+
+        def advance():
+            conn = storage_db.get_connection()
+            with conn:
+                conn.execute(
+                    "INSERT INTO session_checkpoints(session_id,last_message_id,checkpoint_id) VALUES(?,?,?)",
+                    (session_id, 10_000, "newer"),
+                )
+            conn.close()
+
+        result = self._run(session_id, advance)
+        self.assertEqual(result["status"], "checkpointed")
+        conn = storage_db.get_connection()
+        row = conn.execute("SELECT last_message_id, checkpoint_id FROM session_checkpoints WHERE session_id=?", (session_id,)).fetchone()
+        conn.close()
+        self.assertEqual((row["last_message_id"], row["checkpoint_id"]), (10_000, "newer"))
+
+
 if __name__ == "__main__":
     unittest.main()

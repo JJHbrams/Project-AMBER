@@ -121,13 +121,17 @@ try {{
   Set-EngramJointStartup @p -Mode on
   Assert (-not (Test-Path -LiteralPath $oldPath)) 'legacy duplicate retained'
   $lnk = Join-Path $p.StartupDirectory 'AMBER (ENGRAM).lnk'
-  Assert (Test-Path -LiteralPath $lnk) 'ON missing host'
+  Assert (-not (Test-Path -LiteralPath $lnk)) 'ON kept the Startup shortcut'
+  Assert ((Get-EngramRunValue -RunKey $p.RunKey -Name 'AMBER (ENGRAM) Host') -ceq ('"{{0}}"' -f $p.HostExecutable)) 'ON missing host Run value'
+  $rec = Get-Content -LiteralPath (Join-Path $p.StateDirectory 'joint-startup.json') -Raw | ConvertFrom-Json
+  Assert ($rec.version -eq 2 -and $rec.run_name -eq 'AMBER (ENGRAM) Host') 'record is not v2 with run_name'
   Assert ((Get-ItemPropertyValue -LiteralPath $p.RunKey -Name EngramOverlay) -match '--provider$') 'ON missing provider'
   Assert (-not (Test-Path -LiteralPath (Join-Path $p.ExternalRoot 'runtime/.installed-by-amber'))) 'adopted runtime'
   Set-EngramJointStartup @p -Mode on
   Set-EngramJointStartup @p -Mode on -HostOnly
   Set-EngramJointStartup @p -Mode off
   Assert (-not (Test-Path -LiteralPath $lnk)) 'OFF retained owned host'
+  Assert (-not (Get-EngramRunValue -RunKey $p.RunKey -Name 'AMBER (ENGRAM) Host')) 'OFF retained host Run value'
   Assert (-not (Get-ItemProperty -LiteralPath $p.RunKey -Name EngramOverlay -ErrorAction SilentlyContinue)) 'OFF retained owned Run'
   Set-EngramJointStartup @p -Mode on
   Set-ItemProperty -LiteralPath $p.RunKey -Name EngramOverlay -Value 'user-custom'
@@ -136,15 +140,15 @@ try {{
   $failed = $false
   try {{ Set-EngramJointStartup @p -Mode on }} catch {{ $failed = $true }}
   Assert $failed 'ON accepted conflict'
-  Assert (-not (Test-Path -LiteralPath $lnk)) 'conflict partially wrote host'
+  Assert (-not (Get-EngramRunValue -RunKey $p.RunKey -Name 'AMBER (ENGRAM) Host')) 'conflict partially wrote host'
   Remove-ItemProperty -LiteralPath $p.RunKey -Name EngramOverlay
   Remove-Item -LiteralPath (Join-Path $p.ExternalRoot 'runtime/Scripts/engram-custom-overlayw.exe')
   $failed = $false
   try {{ Set-EngramJointStartup @p -Mode on }} catch {{ $failed = $true }}
   Assert $failed 'ON accepted missing runtime'
-  Assert (-not (Test-Path -LiteralPath $lnk)) 'missing runtime partially wrote host'
+  Assert (-not (Get-EngramRunValue -RunKey $p.RunKey -Name 'AMBER (ENGRAM) Host')) 'missing runtime partially wrote host'
   Set-EngramJointStartup @p -Mode on -HostOnly
-  Assert (Test-Path -LiteralPath $lnk) 'host-only install failed'
+  Assert (Get-EngramRunValue -RunKey $p.RunKey -Name 'AMBER (ENGRAM) Host') 'host-only install failed'
   Write-Output 'PASS: preserve/on/idempotent/off/unowned/conflict/missing/host-only'
 }} finally {{
   if (Test-Path -LiteralPath $p.RunKey) {{ Remove-Item -LiteralPath $p.RunKey -Force }}
@@ -154,6 +158,100 @@ try {{
                                            capture_output=True, text=True, timeout=60)
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
                 self.assertIn('PASS:', completed.stdout)
+
+    def test_host_run_value_replaces_startup_shortcut(self):
+        # Windows skipped every Startup-folder item on 2026-11-30 while HKCU Run apps
+        # started: the host is registered in Run, and an owned .lnk migrates there
+        # even in preserve mode. Real COM/registry in an isolated folder and key.
+        template = r"""
+$ErrorActionPreference = 'Stop'
+. '@@JS@@'
+function Assert($condition, $message) { if (-not $condition) { throw $message } }
+function New-Lnk($path, $target, $description) {
+  $l = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+  $l.TargetPath = $target; $l.Description = $description; $l.Save()
+}
+$name = 'AMBER (ENGRAM) Host'
+$base = 'HKCU:\Software\EngramJointStartupTests\@@KEY@@'
+$root = '@@ROOT@@'
+try {
+  New-Item -Path ($base + '\Run') -Force | Out-Null
+  New-Item -Path ($base + '\Approved') -Force | Out-Null
+  $host1 = Join-Path $root 'one\engram-overlay.exe'; New-Item -ItemType Directory -Path (Split-Path $host1) -Force | Out-Null; New-Item -ItemType File -Path $host1 | Out-Null
+  $host2 = Join-Path $root 'two\engram-overlay.exe'; New-Item -ItemType Directory -Path (Split-Path $host2) -Force | Out-Null; New-Item -ItemType File -Path $host2 | Out-Null
+  $startup = Join-Path $root 'startup'; New-Item -ItemType Directory -Path $startup | Out-Null
+  $p = @{ HostExecutable=$host1; StartupDirectory=$startup; StateDirectory=(Join-Path $root 'state'); ExternalRoot=(Join-Path $root 'ext'); RunKey=($base + '\Run'); ApprovedKey=($base + '\Approved') }
+  $lnk = Join-Path $startup 'AMBER (ENGRAM).lnk'
+
+  # 1. nothing registered: preserve stays a no-op (the user's OFF choice is kept)
+  Set-EngramJointStartup @p -Mode preserve
+  Assert (-not (Get-EngramRunValue -RunKey $p.RunKey -Name $name)) 'preserve created a startup entry from nothing'
+  Assert (-not (Test-Path -LiteralPath (Join-Path $root 'state\joint-startup.json'))) 'preserve wrote a record from nothing'
+
+  # 2. an owned shortcut migrates to the Run key and is removed
+  New-Lnk $lnk $host1 'AMBER (ENGRAM) - Auto Start'
+  Set-EngramJointStartup @p -Mode preserve
+  Assert (-not (Test-Path -LiteralPath $lnk)) 'owned shortcut was not removed'
+  Assert ((Get-EngramRunValue -RunKey $p.RunKey -Name $name) -ceq ('"{0}"' -f $host1)) 'Run value missing after migration'
+  $rec = Get-Content -LiteralPath (Join-Path $root 'state\joint-startup.json') -Raw | ConvertFrom-Json
+  Assert ($rec.owner -eq 'engram-joint-startup-v1' -and $rec.version -eq 2 -and $rec.run_name -eq $name) 'record v2 missing'
+  Set-EngramJointStartup @p -Mode preserve
+  Assert ((Get-EngramRunValue -RunKey $p.RunKey -Name $name) -ceq ('"{0}"' -f $host1)) 'preserve is not idempotent'
+
+  # 3. an owned Run value follows the host to its new path
+  $p2 = $p.Clone(); $p2.HostExecutable = $host2
+  Set-EngramJointStartup @p2 -Mode preserve
+  Assert ((Get-EngramRunValue -RunKey $p.RunKey -Name $name) -ceq ('"{0}"' -f $host2)) 'owned Run value not refreshed'
+
+  # 4. an unrecognised shortcut is never touched
+  New-Lnk $lnk 'C:\elsewhere\other.exe' 'my own shortcut'
+  Set-EngramJointStartup @p2 -Mode preserve
+  Assert (Test-Path -LiteralPath $lnk) 'user shortcut removed'
+  Remove-Item -LiteralPath $lnk -Force
+
+  # 5. a value the user disabled in Startup Apps stays disabled (we never write that key)
+  $disabled = [byte[]](3,0,0,0,0,0,0,0,0,0,0,0)
+  New-ItemProperty -LiteralPath $p.ApprovedKey -Name $name -Value $disabled -PropertyType Binary -Force | Out-Null
+  Set-EngramJointStartup @p -Mode on -HostOnly
+  Assert ((Get-EngramRunValue -RunKey $p.RunKey -Name $name) -ceq ('"{0}"' -f $host1)) 'ON did not write the Run value'
+  $after = (Get-ItemProperty -LiteralPath $p.ApprovedKey -Name $name).$name
+  Assert (($after -join ',') -eq ($disabled -join ',')) 'user-disabled state was overridden'
+  Assert (Test-EngramRunValueUserDisabled -ApprovedKey $p.ApprovedKey -Name $name) 'disabled state not detected'
+
+  # 6. OFF removes the owned Run value
+  Set-EngramJointStartup @p -Mode off
+  Assert (-not (Get-EngramRunValue -RunKey $p.RunKey -Name $name)) 'OFF kept the Run value'
+
+  # 7. a different value under our name is user-managed: ON refuses, preserve keeps the shortcut
+  Set-ItemProperty -LiteralPath $p.RunKey -Name $name -Value 'C:\user\custom.exe' -ErrorAction SilentlyContinue
+  New-ItemProperty -LiteralPath $p.RunKey -Name $name -Value 'C:\user\custom.exe' -PropertyType String -Force | Out-Null
+  Remove-Item -LiteralPath (Join-Path $root 'state\joint-startup.json') -Force
+  $failed = $false
+  try { Set-EngramJointStartup @p -Mode on -HostOnly } catch { $failed = $true }
+  Assert $failed 'ON overwrote a user-managed Run value'
+  New-Lnk $lnk $host1 'AMBER (ENGRAM) - Auto Start'
+  Set-EngramJointStartup @p -Mode preserve 3>$null
+  Assert (Test-Path -LiteralPath $lnk) 'shortcut dropped while the Run name was taken'
+  Assert ((Get-EngramRunValue -RunKey $p.RunKey -Name $name) -ceq 'C:\user\custom.exe') 'user Run value changed'
+
+  # 8. dev-rebuild finds the installed host through the Run value
+  Remove-Item -LiteralPath $lnk -Force
+  New-ItemProperty -LiteralPath $p.RunKey -Name $name -Value ('"{0}"' -f $host1) -PropertyType String -Force | Out-Null
+  Assert ((Get-EngramExistingStartupHost -RunKey $p.RunKey) -eq $host1) 'Get-EngramExistingStartupHost ignores the Run value'
+  Write-Output 'PASS: run-key-migration'
+} finally {
+  if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force }
+}
+"""
+        js = ROOT / 'installer/joint-startup.ps1'
+        for shell in ('powershell', 'pwsh'):
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as tmp:
+                script = (template.replace('@@JS@@', str(js)).replace('@@KEY@@', uuid.uuid4().hex)
+                          .replace('@@ROOT@@', tmp))
+                completed = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', script],
+                                           capture_output=True, text=True, timeout=90)
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                self.assertIn('PASS: run-key-migration', completed.stdout)
 
     def test_entrypoints_reject_nostart_mutation_before_side_effects(self):
         for script in ('INSTALL.ps1', 'installer/install.ps1', 'dev-rebuild.ps1', 'installer/configure.ps1'):

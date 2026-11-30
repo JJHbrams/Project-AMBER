@@ -56,7 +56,14 @@ function Get-EngramCatalogRuntime {
 }
 
 function Get-EngramExistingStartupHost {
+    param([string]$RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run')
     # dev-rebuild must not silently bind login to a disposable development tree.
+    # The Run value is the registration now; the Startup .lnk is the pre-migration form.
+    $runValue = Get-EngramRunValue -RunKey $RunKey -Name $script:EngramHostRunName
+    if ($runValue -match '^"([^"]+)"$') {
+        $runExe = $Matches[1]
+        if ((Split-Path $runExe -Leaf) -eq 'engram-overlay.exe' -and (Test-Path -LiteralPath $runExe -PathType Leaf)) { return $runExe }
+    }
     $startupDir = Get-EngramKnownFolder -Name 'Startup'
     if (-not $startupDir) { throw 'No existing installed host startup. Run INSTALL -AutoStart on from the permanent checkout first.' }
     $path = Join-Path $startupDir 'AMBER (ENGRAM).lnk'
@@ -112,6 +119,37 @@ function Test-EngramHostMigration {
     return $previousOrigin -and $previousOrigin -ceq (Get-EngramArtifactOrigin -Executable $Next)
 }
 
+# 호스트 자동 시작은 HKCU Run 값 하나다. Startup 폴더 .lnk 는 2026-11-30 사용자 재부팅 때
+# 윈도우가 통째로 건너뛰어(AMBER (ENGRAM).lnk, Ollama.lnk 모두 미실행) 신뢰할 수 없었다.
+# 값 이름은 외부 renderer 공급자가 쓰는 EngramOverlay 와 겹치지 않게 따로 둔다.
+$script:EngramHostRunName = 'AMBER (ENGRAM) Host'
+$script:EngramStartupApprovedRunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+
+function Format-EngramHostRunCommand {
+    param([Parameter(Mandatory)][string]$Executable, [string]$Arguments = '')
+    $command = '"{0}"' -f $Executable
+    if ($Arguments) { $command += ' ' + $Arguments }
+    return $command
+}
+
+function Get-EngramRunValue {
+    param([Parameter(Mandatory)][string]$RunKey, [Parameter(Mandatory)][string]$Name)
+    $item = Get-ItemProperty -LiteralPath $RunKey -Name $Name -ErrorAction SilentlyContinue
+    if ($item -and $item.PSObject.Properties[$Name]) { return [string]$item.PSObject.Properties[$Name].Value }
+    return ''
+}
+
+# 사용자가 시작 앱 설정에서 끈 항목은 StartupApproved\Run 에 홀수 첫 바이트(03)로 남는다.
+# 이 키는 읽기만 한다 — 사용자가 끈 것을 설치기가 다시 켜서는 안 된다.
+function Test-EngramRunValueUserDisabled {
+    param([Parameter(Mandatory)][string]$ApprovedKey, [Parameter(Mandatory)][string]$Name)
+    try {
+        $item = Get-ItemProperty -LiteralPath $ApprovedKey -Name $Name -ErrorAction Stop
+        $bytes = $item.PSObject.Properties[$Name].Value
+        return [bool]($bytes -is [byte[]] -and $bytes.Length -gt 0 -and (($bytes[0] -band 1) -eq 1))
+    } catch { return $false }
+}
+
 function Set-EngramJointStartup {
     param(
         [ValidateSet('preserve','on','off')][string]$Mode = 'preserve',
@@ -121,7 +159,9 @@ function Set-EngramJointStartup {
         [string]$StartupDirectory = '',
         [string]$StateDirectory = (Join-Path $env:USERPROFILE '.engram'),
         [string]$ExternalRoot = (Join-Path $env:LOCALAPPDATA 'engram-overlay'),
-        [string]$RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        # ENGRAM_TEST_RUN_KEY: test-only isolation so tests never write the real HKCU Run key.
+        [string]$RunKey = $(if ($env:ENGRAM_TEST_RUN_KEY) { $env:ENGRAM_TEST_RUN_KEY } else { 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' }),
+        [string]$ApprovedKey = $script:EngramStartupApprovedRunKey
     )
     # Called only outside NoStart by the entrypoints. Preserve the user's ON/OFF
     # choice, but finish an exact owned path migration deferred by NoStart.
@@ -129,27 +169,42 @@ function Set-EngramJointStartup {
         try { Resolve-EngramDeferredComponentStartup -Root $ExternalRoot -StateDirectory $StateDirectory -RunKey $RunKey }
         catch { Write-Warning ('Deferred external login update remains pending; original entry preserved: ' + $_.Exception.Message) }
     }
-    if ($Mode -eq 'preserve') { return }
+    # The Startup folder is only used to migrate/remove the old .lnk. If it cannot be
+    # resolved the Run value is still registered.
     if (-not $StartupDirectory) { $StartupDirectory = Get-EngramKnownFolder -Name 'Startup' }
-    if (-not $StartupDirectory) {
-        Write-Host "  [!] 자동시작(Startup) 등록을 건너뜁니다 — 기능은 정상 동작하며 이 부분만 생략됩니다." -ForegroundColor Yellow
-        return
-    }
     $recordPath = Join-Path $StateDirectory 'joint-startup.json'
-    $linkPath = Join-Path $StartupDirectory 'AMBER (ENGRAM).lnk'
+    $linkPath = if ($StartupDirectory) { Join-Path $StartupDirectory 'AMBER (ENGRAM).lnk' } else { $null }
     $record = $null
     if (Test-Path -LiteralPath $recordPath) {
         $record = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json -ErrorAction Stop
         if ($record.owner -ne 'engram-joint-startup-v1') { throw 'Unrecognized startup ownership record; preserved.' }
     }
     $shell = New-Object -ComObject WScript.Shell
-    $currentLink = if (Test-Path -LiteralPath $linkPath) { $shell.CreateShortcut($linkPath) } else { $null }
-    $legacyPath = Join-Path $StartupDirectory 'engram-overlay.lnk'
-    $legacy = if (Test-Path -LiteralPath $legacyPath) { $shell.CreateShortcut($legacyPath) } else { $null }
+    $currentLink = if ($linkPath -and (Test-Path -LiteralPath $linkPath)) { $shell.CreateShortcut($linkPath) } else { $null }
+    $legacyPath = if ($StartupDirectory) { Join-Path $StartupDirectory 'engram-overlay.lnk' } else { $null }
+    $legacy = if ($legacyPath -and (Test-Path -LiteralPath $legacyPath)) { $shell.CreateShortcut($legacyPath) } else { $null }
     $legacyOwned = $legacy -and $HostExecutable -and $legacy.TargetPath -eq $HostExecutable -and
         $legacy.Arguments -eq $HostArguments -and ($legacy.Description -like '*ENGRAM*')
     $run = Get-ItemProperty -LiteralPath $RunKey -Name EngramOverlay -ErrorAction SilentlyContinue
     $currentRun = if ($run) { [string]$run.EngramOverlay } else { '' }
+    $runName = $script:EngramHostRunName
+    $currentHostRun = Get-EngramRunValue -RunKey $RunKey -Name $runName
+    $desiredHostRun = if ($HostExecutable) { Format-EngramHostRunCommand -Executable $HostExecutable -Arguments $HostArguments } else { '' }
+    $recordedHostRun = if ($record -and $record.PSObject.Properties['host_run']) { [string]$record.host_run } else { '' }
+    $ownedHostRun = [bool]($currentHostRun -and (
+        ($desiredHostRun -and $currentHostRun -ceq $desiredHostRun) -or
+        ($recordedHostRun -and $currentHostRun -ceq $recordedHostRun)))
+    # An owned .lnk matches the record, or is our own AMBER shortcut for this host (or a
+    # relocated checkout of the same origin).
+    $linkMatchesHost = $currentLink -and $HostExecutable -and $currentLink.TargetPath -eq $HostExecutable -and
+        $currentLink.Arguments -eq $HostArguments
+    $linkMatchesRecord = $currentLink -and $record -and $currentLink.TargetPath -eq $record.host -and
+        $currentLink.Arguments -eq $record.arguments
+    $linkMigrates = $currentLink -and $HostExecutable -and -not $currentLink.Arguments -and -not $HostArguments -and
+        $currentLink.Description -like 'AMBER (ENGRAM)*' -and
+        (Test-EngramHostMigration -Previous $currentLink.TargetPath -Next $HostExecutable)
+    $linkOwned = [bool]($currentLink -and ($linkMatchesRecord -or $linkMigrates -or
+        ($linkMatchesHost -and $currentLink.Description -like 'AMBER (ENGRAM)*')))
     $runtimeStartup = ''
     $runtimeMarker = Join-Path $ExternalRoot 'runtime\.installed-by-amber'
     if (Test-Path -LiteralPath $runtimeMarker -PathType Leaf) {
@@ -158,12 +213,39 @@ function Set-EngramJointStartup {
             if ($marker.PSObject.Properties['autostart_value']) { $runtimeStartup = [string]$marker.autostart_value }
         } catch { }
     }
+    if ($Mode -eq 'preserve') {
+        # Keep the user's ON/OFF choice, but move an owned Startup .lnk (which Windows
+        # may skip at logon) to the Run value, and re-point an owned Run value at the
+        # current host path. A user with no startup entry stays without one.
+        if (-not $HostExecutable -or -not (Test-Path -LiteralPath $HostExecutable -PathType Leaf)) { return }
+        if (-not $linkOwned -and -not $legacyOwned -and -not ($ownedHostRun -and $currentHostRun -cne $desiredHostRun)) { return }
+        if ($currentHostRun -and -not $ownedHostRun) {
+            Write-Warning "Run value '$runName' is user-managed or changed; the Startup shortcut was left in place."
+            return
+        }
+        $external = if ($record -and $record.PSObject.Properties['external']) { [string]$record.external } else { '' }
+        New-Item -ItemType Directory -Path $StateDirectory -Force | Out-Null
+        $payload = [ordered]@{ owner='engram-joint-startup-v1'; version=2; run_name=$runName; host_run=$desiredHostRun
+            host=$HostExecutable; arguments=$HostArguments; external=$external }
+        [IO.File]::WriteAllText($recordPath, ($payload | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+        New-Item -Path $RunKey -Force | Out-Null
+        New-ItemProperty -LiteralPath $RunKey -Name $runName -Value $desiredHostRun -PropertyType String -Force | Out-Null
+        if ((Get-EngramRunValue -RunKey $RunKey -Name $runName) -cne $desiredHostRun) { throw 'Host Run value readback verification failed.' }
+        if ($linkOwned) { Remove-Item -LiteralPath $linkPath -Force }
+        if ($legacyOwned) { Remove-Item -LiteralPath $legacyPath -Force }
+        if (Test-EngramRunValueUserDisabled -ApprovedKey $ApprovedKey -Name $runName) {
+            Write-Warning "Run value '$runName' is disabled by the user in Startup Apps; left disabled."
+        }
+        Write-Host 'Engram host startup migrated to the Run key (Startup shortcut removed).'
+        return
+    }
     if ($Mode -eq 'off') {
         if ($legacyOwned) { Remove-Item -LiteralPath $legacyPath -Force }
         if ($currentRun -and $runtimeStartup -and $currentRun -ceq $runtimeStartup) {
             Remove-ItemProperty -LiteralPath $RunKey -Name EngramOverlay
             $currentRun = ''
         }
+        if ($ownedHostRun) { Remove-ItemProperty -LiteralPath $RunKey -Name $runName -ErrorAction SilentlyContinue }
         if (-not $record) {
             if ($currentLink -and $HostExecutable -and $currentLink.TargetPath -eq $HostExecutable -and
                 $currentLink.Arguments -eq $HostArguments -and $currentLink.Description -like 'AMBER (ENGRAM)*') {
@@ -192,34 +274,32 @@ function Set-EngramJointStartup {
     if (-not $HostOnly -and $currentRun -and $currentRun -cne $desiredRun -and $currentRun -cne $runtimeStartup -and (-not $record -or $currentRun -cne $record.external)) {
         throw 'EngramOverlay Run value is user-managed or changed; startup unchanged.'
     }
-    if ($currentLink -and -not (
-        ($currentLink.TargetPath -eq $HostExecutable -and $currentLink.Arguments -eq $HostArguments) -or
-        (-not $currentLink.Arguments -and -not $HostArguments -and $currentLink.Description -like 'AMBER (ENGRAM)*' -and
-         (Test-EngramHostMigration -Previous $currentLink.TargetPath -Next $HostExecutable)) -or
-        ($record -and $currentLink.TargetPath -eq $record.host -and $currentLink.Arguments -eq $record.arguments))) {
+    if ($currentHostRun -and -not $ownedHostRun) {
+        throw "Run value '$runName' is user-managed or changed; startup unchanged."
+    }
+    if ($currentLink -and -not ($linkMatchesHost -or $linkMigrates -or $linkMatchesRecord)) {
         throw 'Existing host startup shortcut differs; startup unchanged.'
     }
-    New-Item -ItemType Directory -Path $StartupDirectory -Force | Out-Null
     New-Item -ItemType Directory -Path $StateDirectory -Force | Out-Null
     # Persist exact intended values before writes for recoverable interrupted setup.
-    $payload = @{ owner='engram-joint-startup-v1'; host=$HostExecutable; arguments=$HostArguments; external=$desiredRun }
+    $payload = [ordered]@{ owner='engram-joint-startup-v1'; version=2; run_name=$runName; host_run=$desiredHostRun
+        host=$HostExecutable; arguments=$HostArguments; external=$desiredRun }
     [IO.File]::WriteAllText($recordPath, ($payload | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
-    $link = $shell.CreateShortcut($linkPath)
-    $link.TargetPath = $HostExecutable
-    $link.Arguments = $HostArguments
-    $link.WorkingDirectory = Split-Path $HostExecutable
-    $link.Description = 'AMBER (ENGRAM) ' + [char]0x2014 + ' Auto Start'
-    $link.WindowStyle = 7
-    $link.Save()
+    # Run value first, shortcut removal second: an interruption never leaves zero entries.
+    New-Item -Path $RunKey -Force | Out-Null
+    New-ItemProperty -LiteralPath $RunKey -Name $runName -Value $desiredHostRun -PropertyType String -Force | Out-Null
+    if ($currentLink) { Remove-Item -LiteralPath $linkPath -Force }
     if ($legacyOwned) { Remove-Item -LiteralPath $legacyPath -Force }
     if (-not $HostOnly) {
-        New-Item -Path $RunKey -Force | Out-Null
         New-ItemProperty -LiteralPath $RunKey -Name EngramOverlay -Value $desiredRun -PropertyType String -Force | Out-Null
     }
-    $verified = $shell.CreateShortcut($linkPath)
-    if ($verified.TargetPath -ne $HostExecutable -or $verified.Arguments -ne $HostArguments -or
+    if ((Get-EngramRunValue -RunKey $RunKey -Name $runName) -cne $desiredHostRun -or
+        ($linkPath -and (Test-Path -LiteralPath $linkPath)) -or
         (-not $HostOnly -and (Get-ItemPropertyValue -LiteralPath $RunKey -Name EngramOverlay) -cne $desiredRun)) {
         throw 'Joint startup readback verification failed.'
+    }
+    if (Test-EngramRunValueUserDisabled -ApprovedKey $ApprovedKey -Name $runName) {
+        Write-Warning "Run value '$runName' is disabled by the user in Startup Apps; left disabled."
     }
     if ($HostOnly) { Write-Host 'Engram host startup enabled; external startup preserved.' }
     else { Write-Host 'Joint startup enabled: Engram + installed external catalog provider.' }

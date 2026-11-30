@@ -66,7 +66,7 @@ def _write_frozen_failure(label: str) -> None:
 # are forced offline (never the user-facing launchers or overlay children, whose
 # environment reaches the user's own claude/codex/ML processes). Every other
 # process that loads the encoder is covered at model-load time in semantic_graph.
-_MODEL_ROLES = frozenset({"mcp-server", "kg-watcher", "embedding-check", "smoke-check"})
+_MODEL_ROLES = frozenset({"mcp-server", "kg-watcher", "embedding-check", "smoke-check", "semantic-worker"})
 
 
 def _configure_model_network(role: str, argv: list[str]) -> bool:
@@ -180,6 +180,12 @@ def _dispatch_backend_role() -> bool:
             import mcp_server
             mcp_server.main(rest)
             return True
+        if role == "semantic-worker":
+            # Kuzu graph / embeddings / KG sync live in this one process (issue #18).
+            # The MCP front spawns it and never opens the graph itself.
+            from core.graph.semantic.worker import main as semantic_worker_main
+
+            raise SystemExit(semantic_worker_main(rest))
         if role == "claude-root-launcher":
             from core.integrations.claude_root_launcher import main
             raise SystemExit(main(argv[2:]))
@@ -243,6 +249,7 @@ def _dispatch_backend_role() -> bool:
 
             from core.graph.semantic import get_semantic_graph, run_sg_coro
 
+            os.environ["ENGRAM_SEMANTIC_OWNER"] = "1"
             graph = get_semantic_graph()
             vector = run_sg_coro(
                 graph.compute_query_embedding("engram smoke check")
@@ -255,6 +262,7 @@ def _dispatch_backend_role() -> bool:
             return True
         if role == "embedding-check":
             from core.graph.semantic import get_semantic_graph, run_sg_coro
+            os.environ["ENGRAM_SEMANTIC_OWNER"] = "1"
             graph = get_semantic_graph()
             vector = run_sg_coro(
                 graph.compute_query_embedding("engram embedding check")
@@ -316,11 +324,83 @@ def _cleanup_dev_restart_orphans() -> None:
         _raw_log(f"[entry] dev restart orphan cleanup failed: {exc}")
 
 
+HOST_MUTEX_NAME = "Local\\AMBER-ENGRAM-host"
+_ERROR_ALREADY_EXISTS = 183
+_host_mutex_handle = None
+
+
+def _host_mutex_name() -> str:
+    """테스트가 실제로 떠 있는 호스트의 mutex 와 겹치지 않게 이름을 바꿀 수 있다."""
+    return os.environ.get("ENGRAM_HOST_MUTEX_NAME") or HOST_MUTEX_NAME
+
+
+def _acquire_host_single_instance(
+    name: str | None = None, wait_seconds: float | None = None, force: bool = False
+) -> bool:
+    """호스트(overlay) 단일 인스턴스 mutex. 획득하면 True, 이미 다른 호스트가 있으면 False.
+
+    재시작(overlay.restart)은 옛 프로세스가 끝나기 전에 새 프로세스를 띄우므로, 이미
+    있을 때는 mutex 가 사라질 때까지(= 옛 프로세스 종료) wait_seconds 동안 기다린다.
+    핸들은 프로세스 수명 동안 닫지 않는다. Windows 가 아니거나 API 실패면 막지 않는다.
+    """
+    global _host_mutex_handle
+    if os.name != "nt":
+        return True
+    name = name or _host_mutex_name()
+    if wait_seconds is None:
+        try:
+            wait_seconds = float(os.environ.get("ENGRAM_HOST_MUTEX_WAIT_SEC", "60"))
+        except ValueError:
+            wait_seconds = 60.0
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        deadline = time.monotonic() + max(0.0, wait_seconds)
+        waiting_logged = False
+        while True:
+            ctypes.set_last_error(0)
+            handle = kernel32.CreateMutexW(None, False, name)
+            error = ctypes.get_last_error()
+            if not handle:
+                _raw_log(f"[entry] host mutex unavailable (error={error}); not enforcing single instance")
+                return True
+            if error != _ERROR_ALREADY_EXISTS:
+                _host_mutex_handle = handle
+                return True
+            if force:
+                _host_mutex_handle = handle
+                return True
+            kernel32.CloseHandle(handle)
+            if not waiting_logged and wait_seconds > 0:
+                waiting_logged = True
+                _raw_log(f"[entry] host mutex held by another host; waiting up to {wait_seconds:.0f}s")
+            if time.monotonic() >= deadline:
+                _raw_log(f"[entry] host mutex still held after {max(0.0, wait_seconds):.0f}s; exiting")
+                return False
+            time.sleep(0.25)
+    except Exception as exc:
+        _raw_log(f"[entry] host mutex check failed: {exc}; not enforcing single instance")
+        return True
+
+
 def run() -> None:
     """원래 engram_overlay_entry.py 의 모듈 레벨 본문. 순서 유지."""
     global _log_path, _session_log_path
 
     if _dispatch_backend_role():
+        sys.exit(0)
+
+    # 자식 역할은 위에서 이미 반환했으므로 mutex 를 잡지 않는다. 호스트만 하나여야 한다
+    # (두 번째 실행이 STM 포트를 "재사용"하며 계속 살아 있던 문제).
+    if os.environ.get("ENGRAM_DEV_SOURCE_RESTART") == "1":
+        # 개발 재시작은 뒤의 handover 가 옛 호스트를 내리므로 막지 않되, 핸들은 잡아 둔다.
+        _acquire_host_single_instance(wait_seconds=0, force=True)
+    elif not _acquire_host_single_instance():
+        _raw_log(f"[entry] 이미 실행 중인 호스트가 있어 종료합니다 (mutex {_host_mutex_name()}), pid={os.getpid()}")
         sys.exit(0)
 
     from overlay.main import main
@@ -344,15 +424,40 @@ def run() -> None:
     try:
         # 패키지 루트를 sys.path에 추가 (pyinstaller 환경 대응)
         sys.path.insert(0, str(_ROOT))
+        from core.observability.log_retention import (
+            MB as _MB,
+            SafeRotatingFileHandler,
+            retention_settings,
+            rotate_if_large,
+        )
+
+        _retention: dict = {}
+        try:
+            from overlay.config import load_cfg as _load_cfg
+
+            _retention = retention_settings(_load_cfg(create_user_config=False))
+        except Exception:
+            _retention = retention_settings()
+        _overlay_log_bytes = int(float(_retention["overlay_log_max_mb"]) * _MB)
+        _overlay_log_backups = int(_retention["overlay_log_backups"])
+        # 핸들러가 열기 전에 기존 대형 파일을 .1 로 보존 회전한다(열려 있으면 핸들러가 나중에 미룸 처리).
+        rotate_if_large(_log_path, _overlay_log_bytes, _overlay_log_backups)
         logging.basicConfig(
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
             handlers=[
-                logging.FileHandler(str(_log_path), encoding="utf-8"),
-                logging.FileHandler(str(_session_log_path), encoding="utf-8"),
+                SafeRotatingFileHandler(_log_path, _overlay_log_bytes, _overlay_log_backups),
+                SafeRotatingFileHandler(_session_log_path, _overlay_log_bytes, 1),
             ],
         )
         _raw_log("[entry] logging 설정 완료")
+        try:
+            # 옛 onefile 브리지가 남긴 %TEMP%\_MEI* 정리 (백그라운드, 실패해도 무시).
+            from core.install.mei_cleanup import start_background_cleanup
+
+            start_background_cleanup()
+        except Exception as _mei_exc:
+            _raw_log(f"[entry] _MEI cleanup skipped: {_mei_exc}")
         _raw_log(f"[entry] Engram Overlay version={resolve_version().version}")
 
         _raw_log("[entry] 기존 overlay 종료 처리 시작")

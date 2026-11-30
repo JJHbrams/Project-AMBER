@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -19,6 +21,8 @@ from core.install import model_manifest
 from core.install.model_manifest import (
     BUNDLE_CHECK_NAME,
     check_bundled_model,
+    prime_bundled_model_check,
+    reset_bundled_model_check_cache,
     create_manifest,
     write_bundle_check,
 )
@@ -296,6 +300,16 @@ class SemanticStatusTests(unittest.TestCase):
         self.model = _make_model(self.tmp / "src-model")
         self.meipass = self.tmp / "_internal"
         self.bundled = self.meipass / "resource" / "embedding-model"
+        reset_bundled_model_check_cache()
+        self.addCleanup(reset_bundled_model_check_cache)
+
+    def _wait_check(self, model_dir, model_id, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if model_manifest.cached_bundled_model_check(model_dir, model_id) is not None:
+                return
+            time.sleep(0.01)
+        self.fail("bundle check did not finish")
 
     def _graph(self, encoder=None, error=""):
         graph = object.__new__(SemanticGraph)
@@ -328,10 +342,17 @@ class SemanticStatusTests(unittest.TestCase):
         with a, b, patch.dict(os.environ, {"ENGRAM_RUNTIME_ROLE": ""}):
             self.bundled.mkdir(parents=True)
             shutil.copyfile(self.model / "manifest.json", self.bundled / "manifest.json")
+            # Before any result the status is non-blocking "checking".
+            first = self._graph(None).semantic_status()
+            self.assertEqual(first["state"], "checking")
+            self._wait_check(self.bundled, MODEL_ID)
             status = self._graph(None).semantic_status()
             self.assertFalse(status["enabled"])
             self.assertIn("size record unreadable", status["reason"])
+            reset_bundled_model_check_cache()
             _bundle(self.model, self.bundled)
+            self._graph(None).semantic_status()
+            self._wait_check(self.bundled, MODEL_ID)
             self.assertTrue(self._graph(None).semantic_status()["enabled"])
 
     def test_snapshot_does_not_construct_the_graph(self):
@@ -341,9 +362,57 @@ class SemanticStatusTests(unittest.TestCase):
             with a, b:
                 self.bundled.mkdir(parents=True)
                 shutil.copyfile(self.model / "manifest.json", self.bundled / "manifest.json")
+                self.assertEqual(semantic_status_snapshot()["state"], "checking")
+                self.assertTrue(prime_bundled_model_check())
+                self.assertFalse(prime_bundled_model_check())  # one-shot
+                self._wait_check(self.bundled, None)
                 status = semantic_status_snapshot()
             self.assertFalse(status["enabled"])
+            self.assertEqual(status["state"], "failed")
             self.assertIsNone(sg_module._sg_instance)
+
+    def test_prime_is_noop_when_not_frozen(self):
+        self.assertFalse(prime_bundled_model_check())
+        self.assertEqual(model_manifest.bundled_model_check_summary()["state"], "not_applicable")
+
+    def test_loader_check_fills_the_cache(self):
+        _bundle(self.model, self.bundled)
+        self.assertTrue(model_manifest.run_bundled_model_check(self.bundled, MODEL_ID)[0])
+        self.assertEqual(model_manifest.cached_bundled_model_check(self.bundled, MODEL_ID), (True, "complete"))
+        self.assertEqual(model_manifest.bundled_model_check_summary()["count"], 1)
+
+    def test_health_does_not_block_on_a_slow_bundle_check(self):
+        import asyncio
+        import mcp_server as server
+
+        calls = []
+
+        def slow_check(model_dir, expected=None):
+            calls.append(model_dir)
+            time.sleep(5)
+            return True, "complete"
+
+        a, b = self._frozen()
+        with a, b, patch.object(sg_module, "_sg_instance", None), patch.object(
+            model_manifest, "check_bundled_model", slow_check
+        ):
+            self.assertTrue(prime_bundled_model_check())
+
+            async def hit():
+                started = time.monotonic()
+                response = await server._http_health(None)
+                return time.monotonic() - started, json.loads(response.body)
+
+            bodies = []
+            for _ in range(3):
+                elapsed, body = asyncio.run(hit())
+                self.assertLess(elapsed, 0.2)
+                bodies.append(body)
+            bundle = bodies[-1]["semantic"]["bundle_check"]
+            self.assertEqual(bundle["state"], "checking")
+            self.assertEqual(len(calls), 1)  # repeated /health never re-reads the bundle
+            # the front no longer loads the model; with no supervisor started /health says so
+            self.assertEqual(bodies[-1]["semantic"]["state"], "not_started")
 
     def test_health_exposes_semantic_status(self):
         with tempfile.TemporaryDirectory(prefix="engram-health-") as directory:
@@ -360,12 +429,24 @@ class SemanticStatusTests(unittest.TestCase):
             code = """
 import asyncio, json
 import mcp_server as server
-from core.graph.semantic import semantic_graph as m
-g = object.__new__(m.SemanticGraph)
-g._embedding_model_name = "x"
-g._encoder = False
-g._encoder_error = "RuntimeError: bundled embedding model file missing: model.safetensors"
-m._sg_instance = g
+from core.graph.semantic import supervisor as sup
+
+
+class Stub:
+    # what the supervisor cache holds after the worker reported its failure reason
+    def status(self):
+        return {
+            "state": "failed",
+            "reason": "RuntimeError: bundled embedding model file missing: model.safetensors",
+            "db_ready": True, "model_ready": False, "retry_after_secs": 60.0,
+            "worker_pid": 0, "adopted": False, "restarts": 0,
+        }
+
+    def endpoint(self):
+        return None
+
+
+sup.set_supervisor_for_tests(Stub())
 response = asyncio.run(server._http_health(None))
 print(json.dumps(json.loads(response.body)["semantic"]))
 """
@@ -385,7 +466,7 @@ print(json.dumps(json.loads(response.body)["semantic"]))
 
     def test_status_tool_includes_semantic_block(self):
         source = (ROOT / "mcp_server.py").read_text(encoding="utf-8")
-        self.assertIn('"semantic": semantic_status_snapshot()', source)
+        self.assertIn('"semantic": _semantic_health_snapshot()', source)
 
 
 class FrozenOfflineEnvTests(unittest.TestCase):

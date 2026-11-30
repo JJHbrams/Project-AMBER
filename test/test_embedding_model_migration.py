@@ -31,7 +31,7 @@ class EmbeddingModelMigrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self._patcher.stop()
         try:
-            self.sg.async_conn.close()
+            self.sg.close()
         except Exception:
             pass
         self._tmpdir.cleanup()

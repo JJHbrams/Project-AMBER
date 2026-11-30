@@ -147,6 +147,91 @@ class BridgeSidestepHelperTests(unittest.TestCase):
         self.assertTrue(locked.exists(), "a file a session still runs from must survive")
         self.assertTrue(unrelated.exists())
 
+    def _run_helper(self, *args):
+        cmd = [str(POWERSHELL), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HELPER), *args]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def _mei(self, temp, name, dist_info=True, dll=True):
+        folder = temp / name
+        folder.mkdir(parents=True)
+        if dist_info:
+            (folder / "mcp-1.0.0.dist-info").mkdir()
+        if dll:
+            (folder / "python313.dll").write_bytes(b"dll")
+        return folder
+
+    def test_cleanup_temp_removes_only_unused_onefile_extractions(self):
+        temp = self.root / "temp"
+        free = self._mei(temp, "_MEI111")
+        held = self._mei(temp, "_MEI222")
+        no_dist_info = self._mei(temp, "_MEI333", dist_info=False)
+        no_dll = self._mei(temp, "_MEI444", dll=False)
+        wrong_name = self._mei(temp, "_MEIabc")
+        other_app = self._mei(temp, "other_app")
+
+        # An open handle on python3*.dll (a running process) must veto the delete.
+        with open(held / "python313.dll", "rb"):
+            result = self._run_helper("-Action", "CleanupTemp", "-TempDir", str(temp), "-MinAgeMinutes", "0")
+
+        self.assertFalse(free.exists(), result.stdout)
+        self.assertTrue(held.exists(), "a folder whose python dll is in use must survive")
+        for survivor in (no_dist_info, no_dll, wrong_name, other_app):
+            self.assertTrue(survivor.exists(), survivor.name)
+
+    def test_cleanup_temp_probes_the_versioned_dll_not_the_forwarder(self):
+        temp = self.root / "temp"
+        locked = self._mei(temp, "_MEI666", dll=False)
+        (locked / "python3.dll").write_bytes(b"fwd")
+        (locked / "python311.dll").write_bytes(b"dll")
+        forwarder_only = self._mei(temp, "_MEI777", dll=False)
+        (forwarder_only / "python3.dll").write_bytes(b"fwd")
+        extra_held = self._mei(temp, "_MEI888")
+        (extra_held / "_ctypes.pyd").write_bytes(b"pyd")
+
+        # Only python311.dll is locked: python3.dll alone looks free but must not decide.
+        with open(locked / "python311.dll", "rb"), open(extra_held / "_ctypes.pyd", "rb"):
+            result = self._run_helper("-Action", "CleanupTemp", "-TempDir", str(temp), "-MinAgeMinutes", "0")
+
+        self.assertTrue(locked.exists(), result.stdout)
+        self.assertTrue(forwarder_only.exists(), "no versioned dll -> treated as in use")
+        self.assertTrue(extra_held.exists(), "a locked _ctypes.pyd vetoes the delete")
+
+    def test_cleanup_temp_keeps_extractions_younger_than_an_hour(self):
+        temp = self.root / "temp"
+        young = self._mei(temp, "_MEI555")
+
+        self._run_helper("-Action", "CleanupTemp", "-TempDir", str(temp))
+
+        self.assertTrue(young.exists())
+
+    def test_cleanup_temp_with_missing_temp_dir_is_a_no_op(self):
+        self._run_helper("-Action", "CleanupTemp", "-TempDir", str(self.root / "nope"))
+
+    def test_cleanup_bridge_versions_keeps_current_and_in_use_folders(self):
+        bridge_root = self.root / "bridge"
+        for version in ("1.0.0.1", "1.0.0.2", "1.0.0.3"):
+            folder = bridge_root / version
+            self._bridge_exe(folder)
+            (folder / "bridge.json").write_text("{}", encoding="ascii")
+        foreign = bridge_root / "foreign"
+        foreign.mkdir()
+        (foreign / "notes.txt").write_text("not ours", encoding="ascii")
+        self._run_exe(bridge_root / "1.0.0.2" / "engram-mcp-bridge.exe")
+
+        result = self._run_helper("-Action", "CleanupBridgeVersions", "-BridgeRoot", str(bridge_root), "-KeepVersion", "1.0.0.3")
+
+        self.assertFalse((bridge_root / "1.0.0.1").exists(), result.stdout)
+        self.assertTrue((bridge_root / "1.0.0.2").exists(), "a session still runs from this folder")
+        self.assertTrue((bridge_root / "1.0.0.3").exists(), "current version")
+        self.assertTrue(foreign.exists(), "folders the installer did not make are left alone")
+
+    def test_cleanup_bridge_versions_requires_arguments(self):
+        cmd = [str(POWERSHELL), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HELPER), "-Action", "CleanupBridgeVersions"]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+
     def test_helper_is_ascii_with_crlf_for_windows_powershell(self):
         raw = HELPER.read_bytes()
         raw.decode("ascii")
@@ -222,3 +307,44 @@ class InstallerScriptWiringTests(unittest.TestCase):
         self.assertIn("[UninstallDelete]", self.iss)
         entry = 'Type: files; Name: "{app}' + BS + "dist" + BS + "engram-overlay" + BS + 'engram-mcp-bridge.exe.*.old"'
         self.assertIn(entry, self.iss)
+
+    def test_bridge_is_installed_per_version_and_excluded_from_the_overlay_tree(self):
+        main = 'Source: "..' + BS + "dist" + BS + "engram-overlay" + BS + '*"; DestDir: "{app}' + BS + "dist" + BS + 'engram-overlay"; Excludes: "bridge' + BS + '*"'
+        self.assertIn(main, self.iss)
+        bridge = ('Source: "..' + BS + "dist" + BS + "engram-overlay" + BS + "bridge" + BS + '*"; DestDir: "{app}' + BS +
+                  "bridge" + BS + '{#AppVersion}"')
+        self.assertIn(bridge, self.iss)
+        line = [l for l in self.iss.split(CRLF) if l.startswith('Source: "..' + BS + "dist" + BS + "engram-overlay" + BS + "bridge" + BS + '*"')][0]
+        self.assertIn("Check: BridgeCopyNeeded", line)
+        self.assertIn('bridge.json"; Flags: dontcopy', self.iss)
+        # Same-version reinstall compares bridge.json before copying.
+        body = self._body("function BridgeCopyNeeded")
+        self.assertIn("bridge.json", body)
+        self.assertIn("Installed = Staged", body)
+
+    def test_legacy_onefile_bridge_is_removed_on_install_and_uninstall(self):
+        self.assertIn("[InstallDelete]", self.iss)
+        legacy = 'Type: files; Name: "{app}' + BS + "dist" + BS + "engram-overlay" + BS + 'engram-mcp-bridge.exe"'
+        self.assertIn(legacy, self.iss)
+        self.assertIn('Type: filesandordirs; Name: "{app}' + BS + 'bridge"', self.iss)
+
+    def test_post_install_prunes_old_bridge_versions_and_temp_extractions(self):
+        step = self._body("procedure CurStepChanged")
+        cleanup = step.index("RunBridgeHelper('ssPostInstall', 'Cleanup')")
+        self.assertLess(step.index("InstallCompleted := True;"), cleanup)
+        self.assertLess(cleanup, step.index("RunBridgeHelper('ssPostInstall', 'CleanupBridgeVersions')"))
+        self.assertLess(cleanup, step.index("RunBridgeHelper('ssPostInstall', 'CleanupTemp')"))
+        helper = self._body("function RunBridgeHelper")
+        self.assertIn("-KeepVersion", helper)
+        self.assertIn("-BridgeRoot", helper)
+
+    def test_uninstall_runs_the_temp_cleanup(self):
+        self.assertIn("-Action CleanupTemp", self.iss)
+        self.assertIn('RunOnceId: "EngramBridgeTempCleanup"', self.iss)
+
+    def test_configure_receives_the_bridge_version(self):
+        self.assertIn("-BridgeVersion", self.iss)
+        configure = (ROOT / "installer" / "configure.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("[string]$BridgeVersion", configure)
+        self.assertIn("bridge" + BS + "$BridgeVersion" + BS + "engram-mcp-bridge.exe", configure)
+        self.assertNotIn("(Split-Path $DistExe) 'engram-mcp-bridge.exe'", configure)

@@ -1,5 +1,78 @@
 # Release Notes
 
+## 2026-11-30 - v1.5.30: Semantic Work Out of the MCP Server, Sessions Close, One Bridge Process
+
+### Highlights
+
+- **Semantic processing no longer freezes the MCP server.** The Kuzu graph and the embedding
+  model live in a separate `semantic-worker` process. While it loads, `/health` keeps answering
+  (p99 18 ms, previously stalls of up to 181 s) and semantic tools answer "not ready" in about
+  5 ms. The MCP server shrank to 91 MB (no torch or kuzu loaded).
+- **Sessions close on their own.** Idle sessions close after 8 hours without reflection; a resumed
+  conversation continues in a linked session.
+- **One bridge process per client session and no temp unpacking.** The onedir bridge replaces the
+  onefile one that unpacked 50 MB into `%TEMP%` on every start.
+- **The overlay starts once.** Logon start moved to the Run key, and a named mutex makes a second
+  launch exit and a restart hand over cleanly.
+- **Memory capture and sync work again.** Also included since 1.5.27 (1.5.28 and 1.5.29 were
+  development-only): SDK user prompts are stored and missing ones recovered, capture follows every
+  changed transcript at a fraction of the CPU, and post-session sync completes again for the first
+  time since 2026-09-15.
+
+### What Changed
+
+- `core/graph/semantic/worker.py`, `supervisor.py`, `client.py`, `ops.py`, `sync_ops.py`,
+  `context_ops.py`, `discovery.py`, `owner_lock.py` (new); `mcp_server.py`,
+  `core/context/context_builder.py`, `core/memory/store.py`: worker process, supervision and
+  adoption, not-ready responses, the `get_context` semantic budget, and single-owner Kuzu.
+- `core/memory/store.py`, `core/graph/semantic/stm_promoter.py`, `overlay/main.py`,
+  `core/storage/db.py`: idle close with `close_reason` and resumption through
+  `continued_from_session_id`.
+- `engram-mcp-bridge.spec`, `engram-overlay.spec`, `installer/engram-overlay.iss`,
+  `installer/build-overlay.ps1`, `installer/sidestep-engram-bridge.ps1`,
+  `installer/check-bridge-single-process.ps1` (new), `core/install/mei_cleanup.py` (new),
+  `core/install/overlay_manifest.py`: onedir bridge in a versioned folder, single-process smoke,
+  cleanup of unused versions and leftover temp folders.
+- `core/entrypoint.py`, `installer/joint-startup.ps1`, `overlay/settings_window.py`: host mutex,
+  Run-key autostart and the matching settings toggle.
+- `core/memory/transcript_tailer.py`, `core/memory/transcript_capture.py`,
+  `core/memory/capture_state.py`, `core/observability/liveness.py`: offset-based capture, poison
+  record handling, staleness reporting.
+- `scripts/dev/dedupe_messages.py`, `scripts/dev/close_stale_sessions.py`,
+  `scripts/dev/recover_transcript_user_turns.py`: one-off maintenance tools.
+
+### Impact
+
+- Existing installs are offered this release through **check for update**. Open sessions keep
+  working during the upgrade; they move to the new bridge when they reconnect.
+- A Startup-folder shortcut created by an earlier version is migrated to the Run key.
+- Old duplicate messages and stale open sessions are not removed automatically; the maintenance
+  scripts do that on request (overlay stopped, backup first).
+- This release ships the Standalone Windows installer only. The server/client split (Client
+  Overlay installer, Server Docker image) is on hold, so this is not a complete three-deliverable
+  AMBER release, and the semantic worker has not been run in the Docker server mode.
+
+### Validation
+
+- Installed builds 1.5.30.978–980 on the development PC (Windows 11):
+  - Semantic worker killed: ready again in 25.8 s while `/health` answered 49 polls at p50 2 ms,
+    p99 18 ms; MCP killed alone: the same worker was adopted and stayed ready.
+  - A client-identical stdio launch of the installed bridge: one process, no temp folder,
+    64 tools, semantic search returned results.
+  - Upgrade with six sessions open on the old bridge: no rollback; an old-bridge temp folder in use
+    survived cleanup while unused ones were removed.
+  - Idle close, empty-session close and resumption through `continued_from_session_id`; a poison
+    transcript line was skipped while the lines around it were stored.
+  - Overlay quit and relaunch, and restart handover: no leftover processes, one of each role after
+    restart.
+  - Post-session sync: all five stages succeeded through the worker.
+- The release installer AMBER_1.5.30.983 passed the frozen runtime contract, role smoke,
+  dashboard smoke and the bridge single-process check.
+- Tests: no new failures against the unmodified baseline (2,184 passed); two independent
+  acceptance audits; the four defects they found were fixed and re-verified in the installed build.
+- Not yet verified: a Windows reboot with the new Run-key autostart; the staleness path of a file
+  stuck in backoff and the idle-close race guard ran only in unit tests; the Docker server mode.
+
 ## 2026-11-26 - v1.5.27: MCP Server Stays Responsive, Upgrades Pass Open Sessions
 
 ### Highlights

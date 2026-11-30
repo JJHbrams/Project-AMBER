@@ -296,7 +296,9 @@ def _setup_file_logging():
         return
     try:
         _LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.FileHandler(str(_LOG_PATH), encoding="utf-8")
+        from core.observability.log_retention import MB, SafeRotatingFileHandler
+
+        handler = SafeRotatingFileHandler(str(_LOG_PATH), 10 * MB, 5)
         handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
         root.addHandler(handler)
     except Exception:

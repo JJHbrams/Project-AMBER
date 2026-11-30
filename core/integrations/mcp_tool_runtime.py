@@ -298,6 +298,9 @@ def _all_threads_summary(skip_ids, max_threads: int = 40, frames_per_thread: int
     candidates = [item for _, item in busy] + [item for _, item in idle]
     out: list[str] = []
     total = 0
+    # 잘림 표시 "|+N more" 가 들어갈 자리는 항상 남겨 둔다. 글자 상한에 먼저
+    # 닿으면 표시 없이 잘려, 읽는 쪽이 목록이 끝난 줄로 오해한다.
+    marker_room = len(f"|+{len(candidates)} more")
     for index, item in enumerate(candidates):
         remaining = len(candidates) - index
         # 다 못 실으면 마지막 칸은 생략 개수 표시에 남긴다.
@@ -305,10 +308,9 @@ def _all_threads_summary(skip_ids, max_threads: int = 40, frames_per_thread: int
             out.append(f"+{remaining} more")
             break
         sep = 1 if out else 0
-        if total + sep + len(item) > max_chars:
-            marker = f"+{remaining} more"
-            if total + sep + len(marker) <= max_chars:
-                out.append(marker)
+        room = max_chars - (marker_room if remaining > 1 else 0)
+        if total + sep + len(item) > room:
+            out.append(f"+{remaining} more")
             break
         out.append(item)
         total += sep + len(item)

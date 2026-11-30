@@ -26,6 +26,7 @@ param(
     # Install optional presets without changing the active character. Comma-separated IDs.
     [string]$ExternalOverlayComponents = '',
     [ValidateSet('yes','no')][string]$ExternalOverlaySdk = 'no',
+    [switch]$PreferInstalledBridge,
     [switch]$NoStart,
     [switch]$Reconfigure
 )

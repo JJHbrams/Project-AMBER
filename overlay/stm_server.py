@@ -252,9 +252,13 @@ class _STMHandler(BaseHTTPRequestHandler):
             role = "overlay-stm" if os.environ.get("ENGRAM_RUNTIME_ROLE") == "overlay" else "stm-broker"
             import sys
             from core.install.service_config import service_config_provenance
+            from core.observability import liveness
+            # liveness 는 메모리 레지스트리라 디스크 IO 가 없다 - /health 를 느리게 하지 않는다.
             self._send_json({"status": "ok", "pid": os.getpid(), "role": role,
                              "runtime": "frozen" if getattr(sys, "frozen", False) else "source",
-                             "service_config": service_config_provenance()})
+                             "service_config": service_config_provenance(),
+                             "capture": liveness.snapshot("capture"),
+                             "checkpoint": liveness.snapshot("checkpoint")})
 
         elif path == "/stm/messages":
             qs = parse_qs(parsed.query)
@@ -416,13 +420,13 @@ class _STMHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "session_id 또는 scope_key가 필요합니다."}, 400)
                 return
             try:
-                save_message(
+                outcome = save_message(
                     int(session_id), role, content,
                     source_uuid=str(body.get("source_uuid") or "") or None,
                     source_ts=str(body.get("source_ts") or "") or None,
                     source_cwd=str(body.get("source_cwd") or "") or None,
                 )
-                self._send_json({"status": "ok"})
+                self._send_json({"status": "duplicate" if outcome == "duplicate" else "ok"})
             except ValueError as e:
                 if "not open" in str(e):
                     self._send_json({"status": "ended_session"}, 409)

@@ -554,6 +554,10 @@ function Get-SmokeRecordArgs($Results) {
     return $out
 }
 
+# One client session must be exactly one process (no bootloader + child pair, nothing
+# unpacked into %TEMP%\_MEI*). Test-BridgeSingleProcess lives in its own file.
+. (Join-Path $PSScriptRoot "check-bridge-single-process.ps1")
+
 function Invoke-BridgeSmoke([string]$BridgeExe) {
     if (-not (Test-Path -LiteralPath $BridgeExe)) { return 1 }
     $process = Start-Process -FilePath $BridgeExe -ArgumentList @("--help") `
@@ -562,7 +566,10 @@ function Invoke-BridgeSmoke([string]$BridgeExe) {
         $process.Kill(); $process.WaitForExit()
         return 1
     }
-    return [int]$process.ExitCode
+    if ([int]$process.ExitCode -ne 0) { return [int]$process.ExitCode }
+    $reason = Test-BridgeSingleProcess $BridgeExe
+    if ($reason) { Write-OverlayWarn "bridge single-process check failed: $reason"; return 1 }
+    return 0
 }
 
 if ($Mode -eq "skip") {
@@ -705,7 +712,6 @@ try {
             Start-OverlayPhase "clone"
             Write-OverlayStep "Cloning current artifact (hardlinks) into fast stage"
             $copyArgs = @("--copy", "engram-overlay.exe", "--copy", "engram-dashboard.exe")
-            if ($plan.bridge_rebuild) { $copyArgs += @("--copy", "engram-mcp-bridge.exe") }
             $clone = Invoke-OverlayPython $python (@(
                 "-m", "core.install.stage_clone", "--src", $deployTarget, "--dst", $fastStage
             ) + $copyArgs)
@@ -718,10 +724,12 @@ try {
             if ($apply.ExitCode -ne 0) { throw "Fast apply failed: $(Get-LastOutput $apply.Output)" }
             Write-OverlayOk "Fast apply complete"
 
-            $bridgeExe = Join-Path $fastStage "engram-mcp-bridge.exe"
+            # The onedir bridge lives in <artifact>\bridge (hardlinked into the stage).
+            $bridgeDir = Join-Path $fastStage "bridge"
+            $bridgeExe = Join-Path $bridgeDir "engram-mcp-bridge.exe"
             if ($plan.bridge_rebuild) {
                 Start-OverlayPhase "bridge"
-                Write-OverlayStep "Rebuilding engram-mcp-bridge.exe"
+                Write-OverlayStep "Rebuilding the onedir engram-mcp-bridge"
                 $bridgeSpec = Join-Path $Root "engram-mcp-bridge.spec"
                 if (-not (Test-Path -LiteralPath $bridgeSpec)) { throw "Bridge spec not found: $bridgeSpec" }
                 $bridgeTemp = Join-Path ([IO.Path]::GetTempPath()) ("engram-bridge-build-" + [Guid]::NewGuid().ToString("N"))
@@ -731,13 +739,15 @@ try {
                         "--distpath", $bridgeTemp,
                         "--workpath", (Join-Path $Root "build\engram-mcp-bridge")
                     )
-                    $bridgeBuilt = Join-Path $bridgeTemp "engram-mcp-bridge.exe"
-                    if ($bridgeBuild.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $bridgeBuilt)) {
+                    $bridgeBuilt = Join-Path $bridgeTemp "engram-mcp-bridge"
+                    if ($bridgeBuild.ExitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $bridgeBuilt "engram-mcp-bridge.exe"))) {
                         throw "Bridge build failed (exit $($bridgeBuild.ExitCode)): $(Get-LastOutput $bridgeBuild.Output)"
                     }
-                    # Remove first so a hardlinked file is never rewritten in place.
-                    Remove-Item -LiteralPath $bridgeExe -Force -ErrorAction SilentlyContinue
-                    Move-Item -LiteralPath $bridgeBuilt -Destination $bridgeExe
+                    # Replace the whole directory (removing only unlinks the stage's
+                    # hardlinks, never the live artifact) and drop a legacy top-level exe.
+                    if (Test-Path -LiteralPath $bridgeDir) { Remove-Item -LiteralPath $bridgeDir -Recurse -Force }
+                    Remove-Item -LiteralPath (Join-Path $fastStage "engram-mcp-bridge.exe") -Force -ErrorAction SilentlyContinue
+                    Move-Item -LiteralPath $bridgeBuilt -Destination $bridgeDir
                 } finally {
                     if (Test-Path -LiteralPath $bridgeTemp) { Remove-DirectoryDetached $bridgeTemp }
                 }
@@ -839,9 +849,17 @@ try {
             [Text.UTF8Encoding]::new($false)
         )
 
+        # The spec collects the onedir bridge into its own dist\engram-mcp-bridge;
+        # it ships inside the artifact as <artifact>\bridge (the installer places it
+        # in a per-version folder).
+        $tempBridge = Join-Path $tempDist "engram-mcp-bridge"
+        if ($build.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $tempBridge "engram-mcp-bridge.exe"))) {
+            Move-Item -LiteralPath $tempBridge -Destination (Join-Path $tempArtifact "bridge")
+        }
         $artifactsReady = (
             (Test-Path (Join-Path $tempArtifact "engram-overlay.exe")) -and
-            (Test-Path (Join-Path $tempArtifact "engram-dashboard.exe"))
+            (Test-Path (Join-Path $tempArtifact "engram-dashboard.exe")) -and
+            (Test-Path (Join-Path $tempArtifact "bridge\engram-mcp-bridge.exe"))
         )
         if ($build.ExitCode -eq 0 -and $artifactsReady) {
             # The frozen runtime-contract reads build-manifest.json, so the
@@ -851,6 +869,18 @@ try {
             if ($manifest.ExitCode -eq 0) {
                 Write-OverlayStep "Running frozen runtime contract and role smoke tests"
                 $fullSmokeRun = Invoke-SmokeSelection $tempArtifact (Get-FullSmokeSelection)
+                Start-OverlayPhase "smoke:bridge"
+                if ($fullSmokeRun.Failed) {
+                    $fullSmokeRun.Results["bridge"] = "skipped:prior-failure"
+                } elseif ((Invoke-BridgeSmoke (Join-Path $tempArtifact "bridge\engram-mcp-bridge.exe")) -eq 0) {
+                    $fullSmokeRun.Results["bridge"] = "pass"
+                    Write-OverlayOk "bridge --help and single-process check passed"
+                } else {
+                    $fullSmokeRun.Results["bridge"] = "fail"
+                    $fullSmokeRun.Failed = $true
+                    Write-OverlayWarn "bridge smoke failed"
+                }
+                Stop-OverlayPhase
                 $record = Invoke-ManifestCli $python $tempArtifact (Get-SmokeRecordArgs $fullSmokeRun.Results)
                 if ($record.ExitCode -ne 0) { throw "Could not record smoke results: $(Get-LastOutput $record.Output)" }
                 if (-not $fullSmokeRun.Failed) {

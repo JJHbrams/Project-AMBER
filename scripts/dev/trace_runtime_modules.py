@@ -24,6 +24,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 _EMBED = (
+    "import os\n"
+    "os.environ['ENGRAM_SEMANTIC_OWNER'] = '1'\n"
     "from core.graph.semantic import get_semantic_graph, run_sg_coro\n"
     "g = get_semantic_graph()\n"
     "v = run_sg_coro(g.compute_query_embedding('engram embedding check'))\n"

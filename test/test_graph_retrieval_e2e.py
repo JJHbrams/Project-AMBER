@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core.context import context_builder
+from core.graph.semantic.context_ops import LocalSemanticProvider
 from core.graph.semantic.semantic_graph import SemanticGraph
 from scripts.kg.evaluate_graph_retrieval import evaluate_case
 
@@ -74,15 +75,14 @@ class GraphRetrievalEndToEndTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self._embedding_patcher.stop()
         try:
-            self.sg.async_conn.close()
+            self.sg.close()
         except Exception:
             pass
         self._tmpdir.cleanup()
 
     def _context_patches(self):
         return (
-            patch.object(context_builder, "get_semantic_graph", return_value=self.sg),
-            patch("core.graph.semantic.get_semantic_graph", return_value=self.sg),
+            patch.object(context_builder, "_project_kg_entry", return_value=""),
             patch.object(
                 context_builder,
                 "get_identity",
@@ -98,8 +98,10 @@ class GraphRetrievalEndToEndTests(unittest.IsolatedAsyncioTestCase):
     async def _build_prompt(self, query: str) -> str:
         patches = self._context_patches()
         with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], \
-             patches[6], patches[7]:
-            return await context_builder.build_system_prompt(query)
+             patches[6]:
+            return await context_builder.build_system_prompt(
+                query, semantic_provider=LocalSemanticProvider(self.sg)
+            )
 
     async def test_direct_and_paraphrase_queries_inject_second_hop_evidence(self):
         queries = (

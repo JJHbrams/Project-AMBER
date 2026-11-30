@@ -19,6 +19,16 @@ class _SemanticGraph:
         return list(self.hits)
 
 
+class _Worker:
+    """What the MCP front reaches over HTTP: the worker runs the same search on its own graph."""
+
+    def __init__(self, sg):
+        self.sg = sg
+
+    async def search_memory_hits(self, query, **kwargs):
+        return await store.search_memory_hits(query, semantic_graph=self.sg, **kwargs)
+
+
 class ContextRetrievalQualityTests(unittest.IsolatedAsyncioTestCase):
     def test_portable_kg_mapping_ignores_project_path_digest(self):
         with patch.object(
@@ -45,7 +55,7 @@ class ContextRetrievalQualityTests(unittest.IsolatedAsyncioTestCase):
                 "created_at": "",
             },
         ]
-        with patch("core.graph.semantic.get_semantic_graph", return_value=_SemanticGraph(hits)):
+        with patch.object(store, "_semantic_client", return_value=_Worker(_SemanticGraph(hits))):
             result = await store.search_memory_hits(
                 "현재 결정을 바꿔 말해 회상",
                 limit=1,
@@ -65,7 +75,7 @@ class ContextRetrievalQualityTests(unittest.IsolatedAsyncioTestCase):
                 "created_at": "",
             },
         ]
-        with patch("core.graph.semantic.get_semantic_graph", return_value=_SemanticGraph(hits)):
+        with patch.object(store, "_semantic_client", return_value=_Worker(_SemanticGraph(hits))):
             result = await store.search_memory_hits("회상 기준", limit=2, project_key="CurrentProject")
 
         self.assertEqual([hit["id"] for hit in result], ["real"])
@@ -83,7 +93,7 @@ class ContextRetrievalQualityTests(unittest.IsolatedAsyncioTestCase):
                 "created_at": "",
             }
         ]
-        with patch("core.graph.semantic.get_semantic_graph", return_value=_SemanticGraph(hits)):
+        with patch.object(store, "_semantic_client", return_value=_Worker(_SemanticGraph(hits))):
             result = await store.search_memory_hits("현재 프로젝트 질문", limit=2, project_key="CurrentProject")
 
         self.assertEqual(result, [])
@@ -100,7 +110,7 @@ class ContextRetrievalQualityTests(unittest.IsolatedAsyncioTestCase):
                 "created_at": "",
             }
         ]
-        with patch("core.graph.semantic.get_semantic_graph", return_value=_SemanticGraph(hits)):
+        with patch.object(store, "_semantic_client", return_value=_Worker(_SemanticGraph(hits))):
             result = await store.search_memory_hits(
                 "의료 환경에서 감성지능(EI)을 측정하는 임상 연구",
                 limit=2,
@@ -122,7 +132,7 @@ class ContextRetrievalQualityTests(unittest.IsolatedAsyncioTestCase):
                 "created_at": "",
             }
         ]
-        with patch("core.graph.semantic.get_semantic_graph", return_value=_SemanticGraph(hits)):
+        with patch.object(store, "_semantic_client", return_value=_Worker(_SemanticGraph(hits))):
             result = await store.search_memory_hits(
                 "기억 검색 질문을 바꿔 말해도 무관한 분야가 섞이지 않는 기준",
                 limit=2,
@@ -140,7 +150,7 @@ class ContextRetrievalQualityTests(unittest.IsolatedAsyncioTestCase):
                 "created_at": "",
             }
         ]
-        with patch("core.graph.semantic.get_semantic_graph", return_value=_SemanticGraph(hits)):
+        with patch.object(store, "_semantic_client", return_value=_Worker(_SemanticGraph(hits))):
             result = await store.search_memory_hits("현재 프로젝트 질문", limit=2, project_key="CurrentProject")
 
         self.assertEqual(result, [])
@@ -153,7 +163,7 @@ class ContextRetrievalQualityTests(unittest.IsolatedAsyncioTestCase):
         )
         hits = [{"id": "canary", "content": content, "score": 0.80, "created_at": ""}]
 
-        with patch("core.graph.semantic.get_semantic_graph", return_value=_SemanticGraph(hits)):
+        with patch.object(store, "_semantic_client", return_value=_Worker(_SemanticGraph(hits))):
             negative = await store.search_memory_hits(
                 "의료 환경의 감성지능 EI 연구",
                 limit=2,
@@ -194,7 +204,7 @@ class ContextRetrievalQualityTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
         with (
-            patch("core.graph.semantic.get_semantic_graph", side_effect=RuntimeError("semantic unavailable")),
+            patch.object(store, "_semantic_client", side_effect=RuntimeError("semantic unavailable")),
             patch.object(store, "get_connection", return_value=_Connection()),
         ):
             result = await store.search_memories(

@@ -2,16 +2,54 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from core.context import context_builder
+from core.graph.semantic import context_ops
+from core.graph.semantic.context_ops import LocalSemanticProvider
 
 
 class _SemanticGraph:
     enabled = True
 
-    def __init__(self, graph_hits):
-        self.graph_hits = graph_hits
+    def __init__(self, graph_hits=(), episode_hits=()):
+        self.graph_hits = list(graph_hits)
+        self.episode_hits = list(episode_hits)
+        self.graph_retrieve = AsyncMock(side_effect=self._graph)
+
+    async def _graph(self, episode_hits):
+        return list(self.graph_hits)
 
     async def graph_retrieve_from_episodes(self, episode_hits):
-        return list(self.graph_hits)
+        return await self.graph_retrieve(episode_hits)
+
+    async def compute_query_embedding(self, text):
+        return [1.0]
+
+    async def semantic_search(self, *args, **kwargs):
+        return []
+
+    async def episode_semantic_search(self, *args, **kwargs):
+        return list(self.episode_hits)
+
+
+class _Provider:
+    """Stands in for the semantic worker: returns the already computed semantic inputs."""
+
+    def __init__(self, context):
+        self.context = context
+
+    async def semantic_context(self, **kwargs):
+        return self.context
+
+
+def _prompt_patches():
+    return (
+        patch.object(context_builder, "get_identity", return_value={"name": "Engram", "narrative": ""}),
+        patch.object(context_builder, "get_persona", return_value={}),
+        patch.object(context_builder, "get_themes", return_value=[]),
+        patch.object(context_builder, "render_persona", return_value="persona"),
+        patch.object(context_builder, "render_directives_prompt", return_value=""),
+        patch.object(context_builder, "render_curiosity_prompt", return_value=""),
+        patch.object(context_builder, "_project_kg_entry", return_value=""),
+    )
 
 
 class ContextGraphEvidenceTests(unittest.IsolatedAsyncioTestCase):
@@ -35,44 +73,29 @@ class ContextGraphEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 ],
             }
         ]
-        with patch.object(
-            context_builder,
-            "get_semantic_graph",
-            return_value=_SemanticGraph(graph_hits),
-        ):
-            snippet = await context_builder._graph_evidence_snippet(
-                [{"id": "77", "content": "decision", "score": 0.8}]
-            )
+        snippet = await context_ops.graph_evidence_snippet(
+            _SemanticGraph(graph_hits), [{"id": "77", "content": "decision", "score": 0.8}]
+        )
 
         self.assertIn("[0.432] ep#77 -[semantic]-> Memory Roadmap", snippet)
         self.assertIn("-[supports]-> Retrieval Design", snippet)
         self.assertIn("Graph-aware retrieval decision", snippet)
 
     async def test_build_prompt_injects_graph_evidence_after_filtered_episode(self):
-        episode_hits = [{"id": "77", "content": "remembered decision", "score": 0.8}]
-        common_patches = (
-            patch.object(context_builder, "get_identity", return_value={"name": "Engram", "narrative": ""}),
-            patch.object(context_builder, "get_persona", return_value={}),
-            patch.object(context_builder, "get_themes", return_value=[]),
-            patch.object(context_builder, "render_persona", return_value="persona"),
-            patch.object(context_builder, "render_directives_prompt", return_value=""),
-            patch.object(context_builder, "render_curiosity_prompt", return_value=""),
-            patch.object(context_builder, "_precompute_query_vec", new=AsyncMock(return_value=[1.0])),
-            patch.object(context_builder, "_kg_context_snippet", new=AsyncMock(return_value="")),
-            patch.object(context_builder, "search_memory_hits", new=AsyncMock(return_value=episode_hits)),
-            patch.object(
-                context_builder,
-                "_graph_evidence_snippet",
-                new=AsyncMock(return_value="[0.500] ep#77 -> Retrieval Design"),
-            ),
-            patch.object(context_builder, "_wiki_reminder_snippet", new=AsyncMock(return_value="")),
+        provider = _Provider(
+            {
+                "kg_lines": [],
+                "episode_hits": [{"id": "77", "content": "remembered decision", "score": 0.8}],
+                "graph_evidence": "[0.500] ep#77 -> Retrieval Design",
+                "wiki_reminder": "",
+            }
         )
-        with common_patches[0], common_patches[1], common_patches[2], common_patches[3], \
-             common_patches[4], common_patches[5], common_patches[6], common_patches[7], \
-             common_patches[8], common_patches[9], common_patches[10]:
+        patches = _prompt_patches()
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
             prompt = await context_builder.build_system_prompt(
                 "graph retrieval decision",
                 project_key="ProjectIntelContunuum",
+                semantic_provider=provider,
             )
 
         self.assertIn("<ctx:memories>\nremembered decision\n</ctx:memories>", prompt)
@@ -80,30 +103,21 @@ class ContextGraphEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "<ctx:graph_evidence>\n[0.500] ep#77 -> Retrieval Design\n</ctx:graph_evidence>",
             prompt,
         )
+        self.assertNotIn(context_builder.SEMANTIC_PENDING_MARKER, prompt)
 
     async def test_no_filtered_episode_means_no_graph_evidence(self):
-        graph_mock = AsyncMock(return_value="unexpected")
-        with (
-            patch.object(context_builder, "get_identity", return_value={"name": "Engram", "narrative": ""}),
-            patch.object(context_builder, "get_persona", return_value={}),
-            patch.object(context_builder, "get_themes", return_value=[]),
-            patch.object(context_builder, "render_persona", return_value="persona"),
-            patch.object(context_builder, "render_directives_prompt", return_value=""),
-            patch.object(context_builder, "render_curiosity_prompt", return_value=""),
-            patch.object(context_builder, "_precompute_query_vec", new=AsyncMock(return_value=[1.0])),
-            patch.object(context_builder, "_kg_context_snippet", new=AsyncMock(return_value="")),
-            patch.object(context_builder, "search_memory_hits", new=AsyncMock(return_value=[])),
-            patch.object(context_builder, "search_memories", new=AsyncMock(return_value=[])),
-            patch.object(context_builder, "_graph_evidence_snippet", new=graph_mock),
-            patch.object(context_builder, "_wiki_reminder_snippet", new=AsyncMock(return_value="")),
-        ):
+        graph = _SemanticGraph(graph_hits=[{"id": "x", "score": 1.0, "summary": "unexpected", "path": []}])
+        patches = _prompt_patches()
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], \
+             patch.object(context_builder, "search_memories_keyword", return_value=[]):
             prompt = await context_builder.build_system_prompt(
                 "medical emotional intelligence study",
                 project_key="ProjectIntelContunuum",
+                semantic_provider=LocalSemanticProvider(graph),
             )
 
         self.assertNotIn("<ctx:graph_evidence>", prompt)
-        graph_mock.assert_not_awaited()
+        graph.graph_retrieve.assert_not_awaited()
 
 
 if __name__ == "__main__":

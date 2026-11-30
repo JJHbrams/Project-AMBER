@@ -39,11 +39,9 @@ class LateTargetSyncTests(unittest.TestCase):
         self.kg = KnowledgeGraph()
         self._patches.append(patch.object(mcp_server, "get_kg", return_value=self.kg))
         self._patches[-1].start()
-        sg_patch = patch("core.graph.semantic.run_sg_coro", return_value={"status": "test"})
-        self._patches.append(sg_patch)
-        sg_patch.start()
-        sg_stub = type("SG", (), {"sync_from_kg": lambda self: None})()
-        self._patches.append(patch.object(mcp_server, "get_semantic_graph", return_value=sg_stub))
+        # 시맨틱 쪽은 워커 몫이다. 여기서는 SQLite KG sync 만 본다 — 워커는 준비 전(deferred)이어도 된다.
+        client_stub = type("Client", (), {"sync_kg_sync": lambda self, token="": {"status": "test"}})()
+        self._patches.append(patch.object(mcp_server, "get_semantic_client", return_value=client_stub))
         self._patches[-1].start()
         self._db = db
 

@@ -7,3 +7,4 @@ dependencies:
   - pip
   - pip:
       - -r requirements.txt
+      - watchdog>=4.0.0

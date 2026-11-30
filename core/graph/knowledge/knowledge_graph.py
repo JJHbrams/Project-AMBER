@@ -636,12 +636,17 @@ class KnowledgeGraph:
         parsed = parse_markdown(text, filepath)
         return bool(parsed["title"]) and parsed["id"] == node_id
 
-    def sync_vault(self, docs_dir: Path, lock_timeout: float = 240.0) -> dict:
-        """볼트를 mtime 증분으로 SQLite 에 동기화한다. MCP kg_sync 와 watcher 폴백의 공용 경로.
+    def sync_vault(self, docs_dir: Path, lock_timeout: float = 240.0, should_cancel=None) -> dict:
+        """볼트를 mtime 증분으로 SQLite 에 동기화한다. MCP kg_sync·watcher·세션 후 sync 의 공용 경로.
 
         한 프로세스 안에서는 한 번에 하나만 돈다 — 겹친 전체 sync 들이 서로의 쓰기 락을
         기다리며 한 시간씩 늘어졌다(2026-10-19 kg-watcher). 앞선 sync 가 lock_timeout 안에
-        안 끝나면 기다리던 스레드를 쌓지 않고 busy 로 돌려준다."""
+        안 끝나면 기다리던 스레드를 쌓지 않고 busy 로 돌려준다.
+
+        should_cancel 이 True 를 돌려주면 파일 사이에서 멈추고 cancelled=True 로 돌려준다.
+        파일별 mtime 이 그때까지 기록되므로 다음 실행은 멈춘 곳부터 이어진다. 이미 반영한
+        파일의 링크는 멈춰도 해석한다 — 건너뛰면 mtime 은 최신이라 다음 실행이 그 파일을
+        다시 보지 않아 엣지가 영영 빠진다."""
         if not _SYNC_VAULT_LOCK.acquire(timeout=lock_timeout):
             return {"synced": 0, "skipped": 0, "unchanged": 0, "pruned": [], "busy": True}
         try:
@@ -649,8 +654,12 @@ class KnowledgeGraph:
 
             synced = skipped = unchanged = 0
             added_new = False
+            cancelled = False
             changed_paths: set[str] = set()
             for f in iter_wiki_md_files(docs_dir):
+                if should_cancel is not None and should_cancel():
+                    cancelled = True
+                    break
                 rel_path = str(f.relative_to(docs_dir))
                 try:
                     mtime = f.stat().st_mtime
@@ -673,6 +682,9 @@ class KnowledgeGraph:
             # 바뀐 파일만 재해석하면 대상보다 먼저 sync 된 링크는 영영 엣지가 되지 않는다.
             if changed_paths:
                 self.resolve_links(docs_dir, restrict_to_paths=None if added_new else changed_paths)
+            if cancelled:
+                # 볼트를 끝까지 보지 않았으니 "없는 파일" 판정은 하지 않는다.
+                return {"synced": synced, "skipped": skipped, "unchanged": unchanged, "pruned": [], "cancelled": True}
             pruned = self.prune_missing(docs_dir)
             return {"synced": synced, "skipped": skipped, "unchanged": unchanged, "pruned": pruned}
         finally:

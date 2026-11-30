@@ -9,6 +9,16 @@ semantic_graph:
   embedding_dimension: 384
   similarity_floor: 0.73
   similarity_ceiling: 0.88
+  # 시맨틱 워커(이슈 #18): Kuzu 그래프·임베딩·KG/에피소드 sync 를 단독 소유하는 별도 프로세스.
+  # MCP 는 워커를 띄우고 감독만 하며 그래프를 열지 않는다.
+  worker:
+    enabled: true
+    # 일반 요청이 이 시간(초) 넘게 끝나지 않으면 워커를 재시작한다.
+    request_stuck_secs: 180
+    # 긴 sync 연산(취소 가능)의 멈춤 판정 시간(초).
+    sync_stuck_secs: 600
+    # 워커가 준비되기 전 쓰기(upsert) 대기열 크기. 넘치면 503 으로 돌려보내고 드리프트 스캔이 채운다.
+    upsert_queue_max: 2000
 
 memory:
   scope:
@@ -47,6 +57,38 @@ memory:
     # 사용자 timezone은 OS local timezone을 사용한다.
     # 선택값. 비어 있으면 Engram Wiki daily note만 기록한다.
     external_daily_dir: ""
+    # 체크포인트 루프 정체 판정 (초). 기본 3 x poll_seconds.
+    stale_after_secs: 180
+
+  # 오래 조용한 열린 세션을 요약·노트 없이 닫는다(close_reason='idle').
+  # 같은 대화가 다시 오면 새 세션이 continued_from 으로 이어받는다(되살리지 않음).
+  idle_close:
+    enabled: true
+    # 마지막 활동(메시지·transcript mtime)이 이 시간(시간) 이상 지나면 닫는다.
+    idle_hours: 8
+    # 메시지가 0개인 세션은 이 시간(시간) 뒤에 닫는다.
+    empty_hours: 1
+    # 한 회차에 닫는 최대 세션 수.
+    max_per_run: 200
+
+  capture:
+    # transcript 캡처 루프 폴링 주기 (초).
+    poll_secs: 3
+    # 최근 이 시간(초) 안에 바뀐 transcript 는 매 폴링마다 읽는다.
+    hot_window_secs: 600
+    # 오래된 transcript 까지 훑는 전체 스캔 주기 (초).
+    full_scan_secs: 180
+    # 한 번에 읽을 transcript 최대 바이트.
+    max_read_bytes: 4194304
+    # 저장 배치당 최대 레코드 수.
+    batch_max_records: 200
+    # 캡처 루프 정체 판정 (초).
+    stale_after_secs: 900
+
+  context:
+    # get_context 가 시맨틱 부분(KG·에피소드·graph_evidence·wiki_reminder)에 쓰는 예산(초).
+    # 넘기거나 워커가 준비 전이면 그 섹션들만 빼고 "[semantic: 준비 중]" 한 줄을 남긴다.
+    semantic_timeout_secs: 2.5
 
   long_term:
     search_limit: 2
@@ -93,10 +135,24 @@ sync:
   # post-session KG sync 워치독 타임아웃 (초). 이 시간 초과 시 강제 취소.
   # 오케스트레이터만 trigger_sync=True로 호출해야 한다; subagent는 trigger_sync=False 전달.
   watchdog_timeout_secs: 240
+  # KG 단계가 kg_sync·kg-watcher 의 진행 중 sync 를 기다리는 최대 시간 (초). 넘으면 busy 로 넘어간다.
+  kg_lock_timeout_secs: 60
+  # post-session sync 의 시맨틱 단계가 워커 준비를 기다리는 최대 시간 (초). 넘으면 deferred 로 기록하고
+  # last_success_at 을 건드리지 않아 idle 스레드가 다시 건다.
+  semantic_ready_wait_secs: 60
   # 마지막 sync 완료 후 재실행 최소 간격 (초). 짧은 시간 내 중복 실행 방지.
   cooldown_secs: 300
   # post-session memories 증분 동기화 배치 크기.
   memories_batch_size: 300
+  # 세션을 닫지 않는 클라이언트(Orca·데스크톱 앱)용 유휴 동기화.
+  # 마지막 성공 후 이 시간(초)이 지나면 source=idle 로 동기화를 예약한다.
+  idle_interval_secs: 21600
+  # 유휴 판정 점검 주기 (초).
+  idle_check_secs: 300
+  # 서버 기동 후 첫 점검까지 대기 (초).
+  idle_initial_delay_secs: 600
+  # 마지막 성공 후 이 시간(초)을 넘기면 /health 가 stale 로 표시한다.
+  stale_after_secs: 86400
 
 mcp:
   # Overlay가 관리하는 MCP HTTP(SSE) 기본 포트.

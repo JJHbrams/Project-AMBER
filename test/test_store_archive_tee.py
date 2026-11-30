@@ -93,3 +93,53 @@ def test_closed_session_rejects_message(isolated_db):
     """세션 검증은 그대로여야 한다 — scope_key 조회로 바꾸면서 깨지기 쉬운 지점."""
     with pytest.raises(ValueError):
         store.save_message(999999, "user", "열린 세션이 아니다")
+
+
+def test_same_source_uuid_is_saved_once_across_messages_and_archive(isolated_db):
+    """같은 transcript 줄이 다시 와도 messages 와 아카이브 모두 한 번만 들어간다."""
+    session_id = store.create_session(scope_key="overlay")
+
+    first = store.save_message(session_id, "user", "한 번만 저장", source_uuid="uuid-A")
+    second = store.save_message(session_id, "user", "한 번만 저장", source_uuid="uuid-A")
+
+    assert (first, second) == ("saved", "duplicate")
+    conn = storage_db.get_connection()
+    n_messages = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id=?", (session_id,)).fetchone()[0]
+    stored_uuid = conn.execute("SELECT source_uuid FROM messages WHERE session_id=?", (session_id,)).fetchone()[0]
+    conn.close()
+    assert n_messages == 1 and stored_uuid == "uuid-A"
+    assert len(archive.search_turns("저장")) == 1
+
+
+def test_rows_without_uuid_are_never_collapsed_in_messages(isolated_db):
+    session_id = store.create_session(scope_key="overlay")
+    for _ in range(3):
+        assert store.save_message(session_id, "user", "uuid 없는 반복 발화") == "saved"
+    conn = storage_db.get_connection()
+    n = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id=?", (session_id,)).fetchone()[0]
+    conn.close()
+    assert n == 3
+
+
+def test_messages_source_uuid_migration_is_idempotent_on_legacy_table(isolated_db):
+    import sqlite3
+
+    root = isolated_db
+    legacy = root / "legacy"
+    legacy.mkdir()
+    conn = sqlite3.connect(str(legacy / "engram.db"))
+    conn.executescript(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, "
+        "role TEXT NOT NULL, content TEXT NOT NULL, timestamp TEXT, source_cwd TEXT NOT NULL DEFAULT '');"
+    )
+    conn.commit()
+    conn.close()
+    storage_db.initialize_db(legacy)
+    storage_db.initialize_db(legacy)  # 두 번째도 터지지 않아야 한다
+    conn = sqlite3.connect(str(legacy / "engram.db"))
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+    idx = [r[1] for r in conn.execute("PRAGMA index_list(messages)")]
+    partial = conn.execute("SELECT sql FROM sqlite_master WHERE name='idx_messages_source_uuid'").fetchone()[0]
+    conn.close()
+    assert "source_uuid" in cols and "idx_messages_source_uuid" in idx
+    assert "WHERE" in partial

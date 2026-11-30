@@ -10,9 +10,10 @@ Claude Code JSONL transcript를 LLM 호출 없이 tail하여 STM에 자동 반�
 """
 
 import json
+import os
 import re
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 
 # ── transcript 파일 경로 ─────────────────────────────────────────────
 
@@ -119,6 +120,104 @@ def read_new_lines(path: Path, offset: int) -> Tuple[int, List[str]]:
     return new_offset, [ln for ln in lines if ln.strip()]
 
 
+def read_new_lines_bin(path: "Path | str", offset: int, max_bytes: int = 4 * 1024 * 1024) -> Tuple[int, List[str]]:
+    """바이너리로 offset 부터 이어 읽어 완전한 줄만 돌려주고, 바이트 정확한 다음 offset 을 준다.
+
+    read_new_lines 는 텍스트 모드로 읽은 뒤 문자열 길이를 다시 encode 해서 offset 을
+    계산한다. CRLF 변환이나 잘못된 바이트(errors=replace 로 U+FFFD 가 되면 3바이트로
+    불어난다)가 섞이면 그 계산이 어긋난다. 여기서는 바이트로 읽어 개행(0x0A) 위치로 직접
+    offset 을 잡고, 줄마다 따로 디코드한다.
+
+    - 파일이 offset 보다 작으면 0 으로 리셋한다.
+    - 개행이 없는 마지막 조각은 보류한다(offset 이 그 줄 시작에 머문다).
+    - 한 줄이 max_bytes 보다 길면 개행이 나올 때까지 이어 읽는다(안 그러면 영원히 멈춘다).
+    """
+    new_offset, spans = read_new_line_spans(path, offset, max_bytes)
+    return new_offset, [ln for ln, _end in spans]
+
+
+def read_new_line_spans(
+    path: "Path | str", offset: int, max_bytes: int = 4 * 1024 * 1024
+) -> Tuple[int, List[Tuple[str, int]]]:
+    """read_new_lines_bin 과 같되, 줄마다 (줄, 그 줄 끝 바이트 offset(개행 포함))을 준다."""
+    max_bytes = max(1, int(max_bytes))
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size < offset:
+            offset = 0
+        f.seek(offset)
+        chunk = f.read(max_bytes)
+        if not chunk:
+            return offset, []
+        while b"\n" not in chunk and offset + len(chunk) < size:
+            more = f.read(max_bytes)
+            if not more:
+                break
+            chunk += more
+
+    end = chunk.rfind(b"\n")
+    if end < 0:
+        return offset, []
+    complete = chunk[: end + 1]
+    lines: List[Tuple[str, int]] = []
+    pos = offset
+    for raw in complete.split(b"\n")[:-1]:  # complete 는 개행으로 끝나므로 마지막은 빈 조각
+        pos += len(raw) + 1
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+        if not raw.strip():
+            continue
+        lines.append((raw.decode("utf-8", errors="replace"), pos))
+    return offset + len(complete), lines
+
+
+class TranscriptFile(NamedTuple):
+    path: Path
+    size: int
+    mtime_ns: int
+
+
+def scan_transcripts(claude_home: Optional[Path] = None) -> List[TranscriptFile]:
+    """~/.claude/projects/<project>/*.jsonl (깊이 2) 를 os.scandir 로 훑는다.
+
+    Path.glob + Path.stat 은 파일마다 객체를 만들고 stat 을 따로 부른다. scandir 의
+    DirEntry.stat() 은 Windows 에서 디렉터리 열거 결과에 이미 크기·mtime 이 실려 있어
+    추가 syscall 이 없다(대신 st_ino/st_dev 는 0 이다 — 필요하면 os.stat 을 다시 부른다).
+    engram 내부 oneshot 프로젝트 폴더는 건너뛴다.
+    """
+    root = (claude_home or (Path.home() / ".claude")) / "projects"
+    out: List[TranscriptFile] = []
+    try:
+        project_iter = os.scandir(root)
+    except OSError:
+        return out
+    with project_iter:
+        for pentry in project_iter:
+            try:
+                if not pentry.is_dir():
+                    continue
+            except OSError:
+                continue
+            if is_engram_internal_project_dir(Path(pentry.path)):
+                continue
+            try:
+                files = os.scandir(pentry.path)
+            except OSError:
+                continue
+            with files:
+                for fentry in files:
+                    if not fentry.name.endswith(".jsonl"):
+                        continue
+                    try:
+                        if not fentry.is_file():
+                            continue
+                        st = fentry.stat()
+                    except OSError:
+                        continue
+                    out.append(TranscriptFile(Path(fentry.path), st.st_size, st.st_mtime_ns))
+    return out
+
+
 # ── 라인 파싱: 노이즈 제거 후 (role, text)만 추출 ──────────────────────
 
 
@@ -136,12 +235,48 @@ _SYSTEM_INJECTED_PREFIXES = (
 )
 
 
-def _is_human_prompt(obj: dict) -> bool:
+def _user_text(content) -> Optional[str]:
+    """user 줄의 message.content 에서 사람이 쓴 텍스트만 뽑는다.
+
+    문자열(CLI typed)과 블록 목록(SDK/Orca/데스크톱 앱 — [{"type":"text",...}]) 둘 다
+    사람 입력일 수 있다. 목록에 tool_result 가 하나라도 있으면 툴 응답 줄이라
+    None. text 블록만 줄바꿈으로 잇고, 시스템 주입 접두 블록과 image/document 는 뺀다.
+    아무 텍스트도 안 남으면 None.
+    """
+    if isinstance(content, str):
+        text = content.strip()
+        return text or None
+    if not isinstance(content, list):
+        return None
+    parts: List[str] = []
+    for block in content:
+        if isinstance(block, str):
+            block = {"type": "text", "text": block}
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "tool_result":
+            return None
+        if btype != "text":
+            continue
+        raw = block.get("text")
+        if not isinstance(raw, str):
+            continue
+        if raw.lstrip().startswith(_SYSTEM_INJECTED_PREFIXES):
+            continue
+        if raw.strip():
+            parts.append(raw.strip())
+    text = "\n".join(parts).strip()
+    return text or None
+
+
+def _is_human_prompt(obj: dict, text: Optional[str] = None) -> bool:
     """사람이 직접 보낸 프롬프트인지 판정한다.
 
     origin 은 CLI 직접 입력(typed)에만 붙고 SDK 경유에는 없다. 그래서 origin 이
     있으면 그 값을 믿고, 없으면 promptSource 로 판정한다. 둘 다 없으면 버린다 —
-    hook 주입이나 task-notification 이 그쪽이다.
+    hook 주입이나 task-notification 이 그쪽이다. text 는 _user_text 로 정규화한
+    값이다(없으면 content 에서 직접 만든다).
     """
     origin = obj.get("origin")
     if isinstance(origin, dict):
@@ -151,8 +286,11 @@ def _is_human_prompt(obj: dict) -> bool:
     if source not in _HUMAN_PROMPT_SOURCES:
         return False
 
-    content = ((obj.get("message") or {}).get("content") or "").lstrip()
-    return not content.startswith(_SYSTEM_INJECTED_PREFIXES)
+    if text is None:
+        text = _user_text((obj.get("message") or {}).get("content"))
+    if not text:
+        return False
+    return not text.lstrip().startswith(_SYSTEM_INJECTED_PREFIXES)
 
 
 def extract_turn(line: str) -> Optional[Tuple[str, str]]:
@@ -166,22 +304,23 @@ def extract_turn(line: str) -> Optional[Tuple[str, str]]:
     except (json.JSONDecodeError, ValueError):
         return None
 
-    if obj.get("isSidechain"):
+    if not isinstance(obj, dict) or obj.get("isSidechain"):
         return None
 
     obj_type = obj.get("type")
     message = obj.get("message") or {}
+    if not isinstance(message, dict):
+        return None
 
     if obj_type == "user":
-        content = message.get("content")
-        if not isinstance(content, str):
-            return None  # list content == tool_result 등, 실제 사람 입력 아님
         if obj.get("isMeta"):
             return None
-        if not _is_human_prompt(obj):
+        text = _user_text(message.get("content"))
+        if not text:
+            return None  # tool_result 줄이거나 남는 텍스트가 없다
+        if not _is_human_prompt(obj, text):
             return None
-        text = content.strip()
-        return ("user", text) if text else None
+        return ("user", text)
 
     if obj_type == "assistant":
         content = message.get("content")
@@ -240,6 +379,16 @@ def extract_turn_records(lines: List[str]) -> List[dict]:
         if rec:
             records.append(rec)
     return records
+
+
+def extract_turn_records_with_ends(spans: List[Tuple[str, int]]) -> List[Tuple[dict, int]]:
+    """extract_turn_records 와 같은 판정. 각 레코드에 그 줄의 끝 바이트 offset 을 붙인다."""
+    out = []
+    for line, end in spans:
+        rec = extract_turn_record(line)
+        if rec:
+            out.append((rec, end))
+    return out
 
 
 # ── 민감정보 마스킹 (규칙 기반 — 문맥 판단 아님, 알려진 패턴만) ─────────

@@ -35,7 +35,7 @@ class SemanticEpToKgMetadataTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self._patcher.stop()
         try:
-            self.sg.async_conn.close()
+            self.sg.close()
         except Exception:
             pass
         self._tmpdir.cleanup()
@@ -267,7 +267,7 @@ class SemanticEpToKgMigrationTests(unittest.TestCase):
                 )
             finally:
                 sg.async_conn.release_connection(check)
-                sg.async_conn.close()
+                sg.close()
 
 
 if __name__ == "__main__":

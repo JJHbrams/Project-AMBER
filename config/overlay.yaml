@@ -305,3 +305,20 @@ mcp:
   # remote_host: "127.0.0.1"  # 외부 직접 접속은 명시적으로 "0.0.0.0" 또는 사설 IP
   # remote_token_file: ""      # 컨테이너/서버의 read-only bearer token YAML 경로
   # remote_allowed_hosts: []   # TLS proxy Host 예: ["engram.example:443"]
+
+logging:
+  # 로그 회전·보관. 기존 대형 파일은 지우지 않고 첫 회전 때 .1 로 보존한다.
+  retention:
+    mcp_log_max_mb: 20 # ~/.engram/mcp-http.log 상한
+    mcp_log_backups: 3
+    overlay_log_max_mb: 10 # overlay.log, logs/overlay-*.log 파일당 상한
+    overlay_log_backups: 5
+    logs_total_cap_mb: 200 # ~/.engram/logs 폴더 전체 상한(제외 대상은 지우지 않음)
+    logs_exclude:
+      - "remote-audit.jsonl"
+      - "remote-provision-*"
+    rules:
+      - { pattern: "overlay-*.log*", max_age_days: 14, max_count: 30 }
+      - { pattern: "session-*.log", max_age_days: 14, max_count: 200 }
+      - { pattern: "crash-*.log", max_age_days: 14, max_count: 200 }
+      - { pattern: "configure-*.log", max_age_days: 30, max_count: 20 }

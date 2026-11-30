@@ -197,7 +197,7 @@ a = Analysis(
         *_tcl_tk_datas,
         *_tk_python_datas,
     ],
-    hiddenimports=['core.context.context_builder', 'core.storage.db', 'core.identity', 'core.memory', 'core.context.directives', 'core.identity.reflection', 'core.identity.curiosity', 'core.common.sanitizer', 'core.memory.bus', 'core.config.runtime_config', 'core.config.remote_tokens', 'core.graph.semantic', 'core.graph.semantic.stm_promoter', 'core.install.bootstrap', 'core.install.model_manifest', 'core.observability.activity', 'core.context.project_scope', 'core.dashboard.app', 'discord_bot', 'discord_bot.bot', 'tkinterweb', 'tkinterweb_tkhtml', 'mcp_server', 'kg_watcher', 'scripts.kg.kg_lint', 'sentence_transformers', 'transformers', 'torch', 'huggingface_hub', 'overlay.bolttagu_editor', 'overlay.native_bolttagu', 'overlay.native_engram_icon', 'overlay.native_mnema', 'overlay.bolttagu_mapping', *_streamlit_hiddenimports, *_mcp_hiddenimports],
+    hiddenimports=['core.context.context_builder', 'core.storage.db', 'core.identity', 'core.memory', 'core.context.directives', 'core.identity.reflection', 'core.identity.curiosity', 'core.common.sanitizer', 'core.memory.bus', 'core.config.runtime_config', 'core.config.remote_tokens', 'core.graph.semantic', 'core.graph.semantic.stm_promoter', 'core.graph.semantic.worker', 'core.graph.semantic.client', 'core.graph.semantic.supervisor', 'core.graph.semantic.ops', 'core.graph.semantic.context_ops', 'core.graph.semantic.sync_ops', 'core.graph.semantic.discovery', 'core.graph.semantic.owner_lock', 'core.graph.semantic.semantic_graph', 'core.install.bootstrap', 'core.install.model_manifest', 'core.observability.activity', 'core.context.project_scope', 'core.dashboard.app', 'discord_bot', 'discord_bot.bot', 'tkinterweb', 'tkinterweb_tkhtml', 'mcp_server', 'kg_watcher', 'watchdog', 'watchdog.observers', 'watchdog.observers.read_directory_changes', 'watchdog.events', 'scripts.kg.kg_lint', 'sentence_transformers', 'transformers', 'torch', 'huggingface_hub', 'overlay.bolttagu_editor', 'overlay.native_bolttagu', 'overlay.native_engram_icon', 'overlay.native_mnema', 'overlay.bolttagu_mapping', *_streamlit_hiddenimports, *_mcp_hiddenimports],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=['installer\\pyi_rth_engram_tk.py'],
@@ -263,11 +263,23 @@ dashboard_exe = EXE(
     version=_windows_version,
 )
 
-# Console-only standalone bridge, also collected by engram-overlay.spec.
+# Console-only standalone bridge (onedir), collected separately from the overlay.
 from PyInstaller.utils.hooks import copy_metadata
+# Conda keeps extension-module DLLs (libexpat, libssl/libcrypto, libffi …) in
+# Library\bin; without conda activation PyInstaller misses them for the small bridge
+# graph and the onedir bridge dies at startup ("DLL load failed: pyexpat / _ssl").
+# See engram-mcp-bridge.spec.
+import os as _os
+_conda_bin = Path(sys.prefix) / 'Library' / 'bin'
+if _conda_bin.is_dir() and str(_conda_bin).lower() not in _os.environ.get('PATH', '').lower():
+    _os.environ['PATH'] = str(_conda_bin) + _os.pathsep + _os.environ.get('PATH', '')
+_bridge_conda_dlls = [
+    (str(p), '.') for p in (Path(sys.prefix) / 'Library' / 'bin' / n for n in ('libexpat.dll', 'expat.dll'))
+    if p.is_file()
+]
 bridge_a = Analysis(
     ['scripts/engram_mcp_bridge.py'], pathex=['.'],
-    binaries=[], datas=copy_metadata('mcp'),
+    binaries=_bridge_conda_dlls, datas=copy_metadata('mcp'),
     hiddenimports=['anyio._backends._asyncio', 'core.install.mcp_bridge_config'],
     hookspath=[], runtime_hooks=[],
     excludes=['tkinter', 'torch', 'transformers', 'numpy', 'pandas', 'streamlit'],
@@ -286,15 +298,29 @@ _payload_spec.loader.exec_module(_payload)
 _payload.dump_toc(Path.cwd(), a, bridge_a, Path('build') / _payload.TOC_NAME)
 
 bridge_exe = EXE(
-    PYZ(bridge_a.pure), bridge_a.scripts, bridge_a.binaries, bridge_a.datas,
+    PYZ(bridge_a.pure), bridge_a.scripts, [],
+    exclude_binaries=True,
     name='engram-mcp-bridge', console=True, debug=False, upx=False, strip=False,
     icon=['resource\\icon.ico'],
+)
+
+# The bridge is onedir and gets its own folder (dist/engram-mcp-bridge) instead of
+# sharing the overlay's _internal: the installer places it in a per-version folder
+# so a running client session never blocks an upgrade. build-overlay.ps1 moves this
+# folder to <artifact>/bridge.
+bridge_coll = COLLECT(
+    bridge_exe,
+    bridge_a.binaries,
+    bridge_a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='engram-mcp-bridge',
 )
 
 coll = COLLECT(
     exe,
     dashboard_exe,
-    bridge_exe,
     a.binaries,
     a.datas,
     strip=False,

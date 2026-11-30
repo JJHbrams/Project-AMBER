@@ -21,3 +21,19 @@ def test_malformed_inputs_leave_files_and_create_no_backup():
    before=p.read_bytes()
    with pytest.raises(ValueError):func(p,'py',[])
    assert p.read_bytes()==before and not list(p.parent.glob(p.name+'.engram-bridge-backup-*'))
+
+
+def test_only_the_latest_backup_is_kept_per_config_file():
+ # The bridge path changes on every install: unbounded backups pile up next to the config.
+ with tempfile.TemporaryDirectory() as d:
+  p=Path(d)/'.mcp.json';p.write_text(json.dumps({'mcpServers':{'other':{'url':'x'}}}))
+  other=Path(d)/'other.json';other.write_text('{}')
+  assert merge_claude(other,'py',['b']);other_backups=list(other.parent.glob('other.json.engram-bridge-backup-*'))
+  for version in ('1','2','3','4'):
+   assert merge_claude(p,'C:/bridge/'+version+'/engram-mcp-bridge.exe',['--x']) 
+   backups=list(p.parent.glob('.mcp.json.engram-bridge-backup-*'))
+   assert len(backups)==1
+  # The surviving backup holds the state just before the latest write (version 3).
+  assert json.loads(backups[0].read_text())['mcpServers']['engram']['command']=='C:/bridge/3/engram-mcp-bridge.exe'
+  assert json.loads(p.read_text())['mcpServers']['engram']['command']=='C:/bridge/4/engram-mcp-bridge.exe'
+  assert list(other.parent.glob('other.json.engram-bridge-backup-*'))==other_backups

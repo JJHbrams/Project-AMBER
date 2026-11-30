@@ -189,9 +189,11 @@ def _sync_via_mcp() -> bool | None:
 
 
 def _do_sync(vault_path: Path) -> bool:
-    """Vault 증분 싱크 — MCP 서버에 위임하고, 서버가 없을 때만 직접 처리한다.
+    """Vault 증분 싱크 — MCP 서버에 위임하고, 서버가 없을 때만 SQLite 까지만 직접 처리한다.
 
     직접 쓰기와 서버 쓰기가 같은 SQLite 를 동시에 잡지 않도록 한쪽만 쓴다.
+    Kuzu(시맨틱 그래프)는 semantic-worker 만 연다 — 서버가 없을 때 여기서 Kuzu 를 직접 열지
+    않는다. 파생물인 시맨틱 그래프는 워커가 준비되면 content_hash/드리프트 스캔으로 따라잡는다.
     서버가 받았지만 반영을 확인 못 했으면 True(재시도 필요)를 돌려준다."""
     try:
         delegated = _sync_via_mcp()
@@ -208,15 +210,7 @@ def _do_sync(vault_path: Path) -> bool:
             res["synced"], res["unchanged"], res["skipped"], len(res["pruned"]),
         )
 
-        from core.graph.semantic import get_semantic_graph, run_sg_coro
-        sg = get_semantic_graph()
-        sem = run_sg_coro(sg.sync_from_kg())
-        logger.info(
-            "직접 시맨틱 싱크 완료 — 노드 %d개 (재임베딩 %d개), 엣지 %d개",
-            sem.get("nodes", 0),
-            sem.get("reembedded", 0),
-            sem.get("edges", 0),
-        )
+        logger.info("시맨틱 그래프는 직접 갱신하지 않음 — semantic-worker 가 다음 sync 에서 따라잡는다")
     except Exception as exc:
         logger.error("싱크 실패: %s", exc, exc_info=True)
     return False

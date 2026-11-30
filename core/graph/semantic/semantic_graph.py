@@ -33,10 +33,19 @@ from typing import Any, Callable, Iterable, TypedDict
 
 from core.config.runtime_config import get_cfg_value, get_db_root_dir
 from core.context.project_scope import resolve_kg_node_id
+from core.graph.semantic.owner_lock import (
+    SemanticOwnerError,
+    acquire_owner_lock,
+    release_owner_lock,
+    require_semantic_owner,
+)
 from core.install.model_manifest import (
     MANIFEST_NAME,
     bundled_manifest_path,
-    check_bundled_model,
+    cached_bundled_model_check,
+    frozen_bundled_model_dir,
+    run_bundled_model_check,
+    schedule_bundled_model_check,
     ensure_cached_model,
     force_model_offline_env,
     model_stamp_from_manifest,
@@ -308,6 +317,8 @@ class SemanticGraph:
     _enabled: bool
     _encoder_error: str = ""
     _encoder_model_dir: str = ""
+    _open_error: str = ""
+    _owner_locked: bool = False
 
     def __init__(
         self,
@@ -382,6 +393,15 @@ class SemanticGraph:
                 logger.info("SemanticGraph(read_only): DB 없음 — 스킵 (%s)", db_path)
                 return
             db_dir.parent.mkdir(parents=True, exist_ok=True)
+            # Single writer: the OS lock is taken before Kuzu opens the files, so a second
+            # process (a stray script, an old MCP) is refused instead of racing the owner.
+            try:
+                acquire_owner_lock(db_path)
+            except SemanticOwnerError as exc:
+                self._open_error = str(exc)
+                logger.warning("SemanticGraph 열기 거부 — %s", exc)
+                return
+            self._owner_locked = True
             self.db = kuzu.Database(db_path, read_only=read_only)
 
             max_concurrent = 4
@@ -407,6 +427,20 @@ class SemanticGraph:
             logger.warning("kuzu 미설치 — SemanticGraph 비활성화. `pip install kuzu`")
         except Exception as exc:
             logger.warning("SemanticGraph 초기화 실패 (%s) — 비활성화", exc)
+
+    def close(self) -> None:
+        """Close the Kuzu connections and give the single-writer lock back."""
+        conn, self.async_conn = self.async_conn, None
+        self.db = None
+        self._enabled = False
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                logger.debug("SemanticGraph.close: async_conn.close 실패", exc_info=True)
+        if self._owner_locked:
+            self._owner_locked = False
+            release_owner_lock(self.db_path)
 
     # ── 스키마 초기화 ─────────────────────────────────────────────────────────
 
@@ -544,10 +578,9 @@ class SemanticGraph:
 
     def _frozen_bundled_model_dir(self) -> Path:
         """Bundled model directory of a frozen build, or raise with the reason."""
-        model_dir = (
-            Path(getattr(sys, "_MEIPASS", "")) / "resource" / "embedding-model"
-        )
-        valid, reason = check_bundled_model(model_dir, self._embedding_model_name)
+        model_dir = frozen_bundled_model_dir()
+        # Real check (runs in the loader worker thread); also fills the cache.
+        valid, reason = run_bundled_model_check(model_dir, self._embedding_model_name)
         if not valid:
             raise RuntimeError(f"{reason} ({model_dir})")
         return model_dir
@@ -566,17 +599,23 @@ class SemanticGraph:
             "model": self._embedding_model_name,
             "model_dir": self._encoder_model_dir,
         }
-        if self._encoder is False:
+        if self._open_error:
+            status.update(enabled=False, state="failed", reason=self._open_error)
+        elif self._encoder is False:
             status.update(enabled=False, state="failed", reason=self._encoder_error or "encoder load failed")
         elif self._encoder is not None:
             status["state"] = "ready"
         elif os.environ.get("ENGRAM_RUNTIME_ROLE") == "overlay":
             status.update(state="blocked", reason="overlay role does not load the encoder")
         elif getattr(sys, "frozen", False):
-            model_dir = Path(getattr(sys, "_MEIPASS", "")) / "resource" / "embedding-model"
-            valid, reason = check_bundled_model(model_dir, self._embedding_model_name)
-            if not valid:
-                status.update(enabled=False, state="failed", reason=reason, model_dir=str(model_dir))
+            # Event-loop safe: cache only. The check itself runs on a daemon thread.
+            model_dir = frozen_bundled_model_dir()
+            cached = cached_bundled_model_check(model_dir, self._embedding_model_name)
+            if cached is None:
+                schedule_bundled_model_check(model_dir, self._embedding_model_name)
+                status.update(state="checking")
+            elif not cached[0]:
+                status.update(enabled=False, state="failed", reason=cached[1], model_dir=str(model_dir))
         return status
 
     async def _get_encoder(self) -> Any:
@@ -1790,17 +1829,22 @@ def semantic_status_snapshot() -> dict[str, Any]:
     if graph is None:
         status: dict[str, Any] = {"enabled": None, "state": "not_initialized", "reason": ""}
         if getattr(sys, "frozen", False):
-            model_dir = Path(getattr(sys, "_MEIPASS", "")) / "resource" / "embedding-model"
-            valid, reason = check_bundled_model(model_dir)
-            if not valid:
-                status.update(enabled=False, state="failed", reason=reason, model_dir=str(model_dir))
+            # Cache only (primed at MCP start-up); never read the bundle on the loop.
+            model_dir = frozen_bundled_model_dir()
+            cached = cached_bundled_model_check(model_dir)
+            if cached is None:
+                status.update(state="checking")
+            elif not cached[0]:
+                status.update(enabled=False, state="failed", reason=cached[1], model_dir=str(model_dir))
         return status
     return graph.semantic_status()
 
 
 def get_semantic_graph() -> SemanticGraph:
+    """The process-wide graph. Only the semantic owner (the worker) may construct it."""
     global _sg_instance
     if _sg_instance is None:
+        require_semantic_owner()
         with _sg_instance_lock:
             if _sg_instance is None:
                 _started = time.perf_counter()

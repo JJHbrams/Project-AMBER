@@ -13,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 with patch("core.storage.db.initialize_db"), patch.object(urllib.request, "urlopen", side_effect=OSError("isolated test")):
     import mcp_server as server
 
+from core.graph.semantic import sync_ops
+
 
 class _Rows:
     def __init__(self, rows):
@@ -83,6 +85,9 @@ class SyncReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.root = self.temp.name
         self.root_patch = patch.object(server, "get_db_root_dir", return_value=self.root)
         self.root_patch.start()
+        # the memories checkpoint now belongs to the semantic worker (sync_ops)
+        self.ops_root_patch = patch.object(sync_ops, "get_db_root_dir", return_value=self.root)
+        self.ops_root_patch.start()
         server._SYNC_STATUS = None
         server._post_session_sync_running.clear()
         server._sync_gate.clear()
@@ -96,11 +101,12 @@ class SyncReliabilityTests(unittest.IsolatedAsyncioTestCase):
         server._sync_cancel.clear()
         server._SYNC_STATUS = None
         server._active_sync_run_id = None
+        self.ops_root_patch.stop()
         self.root_patch.stop()
         self.temp.cleanup()
 
     def _write_checkpoint(self, value):
-        server._save_memories_sync_checkpoint(value)
+        sync_ops.save_memories_sync_checkpoint(value)
 
     async def test_atomic_status_lifecycle_persists(self):
         scheduled = server._save_sync_status(
@@ -135,15 +141,14 @@ class SyncReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 "unlinked_episode_ids": [],
             },
         }
-        with (
-            patch.object(
-                server,
-                "_memories_sync_impl",
-                return_value={"status": "ok", "failed": 0, "total": 77},
-            ),
-            patch.object(server, "get_semantic_graph", return_value=object()),
-            patch.object(server, "_scan_memory_drift", return_value=scan),
-        ):
+        class _WorkerClient:
+            def is_ready(self):
+                return True
+
+            async def manual_memories_sync(self, threshold=None, top_k=3):
+                return {"status": "ok", "failed": 0, "total": 77, "sync_status": dict(scan)}
+
+        with patch.object(server, "get_semantic_client", return_value=_WorkerClient()):
             result = await server.memories_sync()
 
         status = server._load_sync_status()
@@ -199,34 +204,34 @@ class SyncReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def test_checkpoint_behind_complete_kuzu_advances_to_max(self):
         self._write_checkpoint(47)
         sg = _SemanticGraph(_report(count=74))
-        with patch.object(server, "get_connection", return_value=_ScanConnection(range(1, 75))):
-            result = await server._scan_memory_drift(sg)
+        with patch.object(sync_ops, "get_connection", return_value=_ScanConnection(range(1, 75))):
+            result = await sync_ops.scan_memory_drift(sg)
         self.assertEqual(result["checkpoint_id"], 74)
-        self.assertEqual(server._load_memories_sync_checkpoint(), 74)
+        self.assertEqual(sync_ops.load_memories_sync_checkpoint(), 74)
 
     async def test_missing_ids_rewind_to_before_first_missing(self):
         self._write_checkpoint(74)
         sg = _SemanticGraph(_report(missing=(48, 63), count=72))
-        with patch.object(server, "get_connection", return_value=_ScanConnection(range(1, 75))):
-            result = await server._scan_memory_drift(sg)
+        with patch.object(sync_ops, "get_connection", return_value=_ScanConnection(range(1, 75))):
+            result = await sync_ops.scan_memory_drift(sg)
         self.assertEqual(result["checkpoint_id"], 47)
         self.assertEqual(result["drift"]["missing_ids"], ["48", "63"])
 
     async def test_stale_embedding_model_rewinds_full_memory_index(self):
         self._write_checkpoint(74)
         sg = _SemanticGraph(_report(count=74), stale_embeddings=74)
-        with patch.object(server, "get_connection", return_value=_ScanConnection(range(1, 75))):
-            result = await server._scan_memory_drift(sg)
+        with patch.object(sync_ops, "get_connection", return_value=_ScanConnection(range(1, 75))):
+            result = await sync_ops.scan_memory_drift(sg)
         self.assertEqual(result["checkpoint_id"], 0)
         self.assertEqual(result["drift"]["stale_embedding_episodes"], 74)
 
     async def test_checkpoint_ahead_is_clamped(self):
         self._write_checkpoint(100)
         sg = _SemanticGraph(_report(count=3))
-        with patch.object(server, "get_connection", return_value=_ScanConnection((1, 2, 3))):
-            result = await server._scan_memory_drift(sg)
+        with patch.object(sync_ops, "get_connection", return_value=_ScanConnection((1, 2, 3))):
+            result = await sync_ops.scan_memory_drift(sg)
         self.assertEqual(result["checkpoint_id"], 3)
-        self.assertEqual(server._load_memories_sync_checkpoint(), 3)
+        self.assertEqual(sync_ops.load_memories_sync_checkpoint(), 3)
 
     async def test_upsert_failure_does_not_advance_past_failed_row(self):
         self._write_checkpoint(9)
@@ -236,12 +241,12 @@ class SyncReliabilityTests(unittest.IsolatedAsyncioTestCase):
         ]
         sg = _SemanticGraph(_report(missing=(10, 11), count=0), fail_id=11)
         connections = [_ScanConnection((10, 11)), _MemoryConnection(rows)]
-        with patch.object(server, "get_connection", side_effect=connections):
-            result = await server._sync_memories_incremental_async(sg)
+        with patch.object(sync_ops, "get_connection", side_effect=connections):
+            result = await sync_ops.sync_memories_incremental(sg)
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["failed_memory_id"], 11)
         self.assertEqual(result["checkpoint_id"], 10)
-        self.assertEqual(server._load_memories_sync_checkpoint(), 10)
+        self.assertEqual(sync_ops.load_memories_sync_checkpoint(), 10)
 
     async def test_scheduling_skip_reasons_have_close_session_compatible_shape(self):
         server._save_sync_status(
@@ -329,6 +334,128 @@ class SyncReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(close_payload["scope_key"], "project:e2e")
         self.assertEqual(close_payload["summary"], "실제 세션 요약")
         self.assertEqual(close_payload["open_intents"], "배포 확인")
+
+    # ── AUD-A3: 세션을 닫지 않는 클라이언트용 동기화 트리거 ────────────────────
+
+    def _schedule_without_worker(self, **kwargs):
+        class _NoRunThread:
+            def __init__(self, target=None, **_kw):
+                self.target = target
+
+            def start(self):
+                pass
+
+        with (
+            patch.object(server, "threading", types.SimpleNamespace(Thread=_NoRunThread)),
+            patch.object(server, "get_cfg_value", return_value=300),
+        ):
+            return server._schedule_post_session_sync(**kwargs)
+
+    async def test_checkpoint_and_idle_bypass_gate_and_record_source(self):
+        self.assertFalse(server._sync_gate.is_set())
+        for source in ("checkpoint", "idle"):
+            server._post_session_sync_running.clear()
+            server._last_sync_completed_at = 0.0
+            result = self._schedule_without_worker(source=source, require_gate=False)
+            self.assertTrue(result["scheduled"], source)
+            status = server._load_sync_status()
+            self.assertEqual(status["last_schedule"]["source"], source)
+            self.assertEqual(status["last_trigger"]["source"], source)
+        self.assertFalse(server._sync_gate.is_set())
+
+    async def test_default_call_still_requires_gate_and_consumes_it(self):
+        self.assertEqual(self._schedule_without_worker(), {"scheduled": False, "reason": "gate_closed"})
+        self.assertEqual(server._load_sync_status()["last_schedule"]["source"], "close_session")
+        server._sync_gate.set()
+        result = self._schedule_without_worker()
+        self.assertTrue(result["scheduled"])
+        self.assertFalse(server._sync_gate.is_set())
+        self.assertEqual(server._load_sync_status()["last_trigger"]["source"], "close_session")
+
+    async def test_ungated_source_still_honors_cooldown_and_single_flight(self):
+        server._post_session_sync_running.set()
+        result = self._schedule_without_worker(source="checkpoint", require_gate=False)
+        self.assertEqual(result, {"scheduled": False, "reason": "already_running"})
+        server._post_session_sync_running.clear()
+        import time as _time
+
+        server._last_sync_completed_at = _time.monotonic()
+        result = self._schedule_without_worker(source="idle", require_gate=False)
+        self.assertEqual(result, {"scheduled": False, "reason": "cooldown"})
+        self.assertEqual(server._load_sync_status()["last_schedule"]["source"], "idle")
+
+    async def test_idle_sync_due_boundaries(self):
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime(2026, 11, 27, 12, 0, 0, tzinfo=timezone.utc)
+        cfg = {"idle_interval_secs": 21600}
+
+        def status(delta_secs, state="success"):
+            return {"state": state, "last_success_at": (now - timedelta(seconds=delta_secs)).isoformat()}
+
+        self.assertFalse(server._idle_sync_due(status(21599), now, cfg))
+        self.assertTrue(server._idle_sync_due(status(21600), now, cfg))
+        self.assertTrue(server._idle_sync_due(status(21601), now, cfg))
+        self.assertTrue(server._idle_sync_due({"state": "idle", "last_success_at": None}, now, cfg))
+        self.assertTrue(server._idle_sync_due({"state": "failed", "last_success_at": "garbage"}, now, cfg))
+        self.assertFalse(server._idle_sync_due(status(99999, state="running"), now, cfg))
+        self.assertFalse(server._idle_sync_due(status(99999, state="scheduled"), now, cfg))
+
+    async def test_health_fields_are_memory_only_and_flag_stale(self):
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime(2026, 11, 27, tzinfo=timezone.utc)
+        fresh = server._sync_health_fields(
+            {"last_success_at": (now - timedelta(seconds=100)).isoformat(), "last_trigger": {"source": "idle"}},
+            now,
+            86400,
+        )
+        self.assertEqual(fresh["age_seconds"], 100.0)
+        self.assertFalse(fresh["stale"])
+        self.assertEqual(fresh["last_trigger"], {"source": "idle"})
+        old = server._sync_health_fields({"last_success_at": (now - timedelta(seconds=86401)).isoformat()}, now, 86400)
+        self.assertTrue(old["stale"])
+        never = server._sync_health_fields({}, now, 86400)
+        self.assertIsNone(never["age_seconds"])
+        self.assertFalse(never["stale"])
+
+    async def test_sync_request_route_uses_to_thread_and_returns_immediately(self):
+        calls = []
+
+        async def fake_to_thread(func, *args, **kwargs):
+            calls.append((func, args, kwargs))
+            return {"scheduled": True, "reason": "scheduled", "run_id": "r"}
+
+        class _Request:
+            def __init__(self, body):
+                self.body = body
+
+            async def json(self):
+                if isinstance(self.body, Exception):
+                    raise self.body
+                return self.body
+
+        with patch.object(server.asyncio, "to_thread", fake_to_thread):
+            response = await server._http_sync_request(_Request({"source": "checkpoint"}))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.body)["reason"], "scheduled")
+        func, args, kwargs = calls[0]
+        self.assertIs(func, server._schedule_post_session_sync)
+        self.assertEqual(kwargs, {"source": "checkpoint", "require_gate": False})
+
+        for bad in ({"source": "close_session"}, {"source": "other"}, {}, ValueError("bad json")):
+            calls.clear()
+            with patch.object(server.asyncio, "to_thread", fake_to_thread):
+                response = await server._http_sync_request(_Request(bad))
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(calls, [])
+
+    async def test_sync_request_is_not_exposed_on_remote_listener(self):
+        self.assertNotIn("/sync/request", server._remote_allowed_paths())
+
+    async def test_idle_thread_is_not_started_at_import_time(self):
+        names = {t.name for t in threading.enumerate()}
+        self.assertNotIn("engram-sync-idle", names)
 
 
 if __name__ == "__main__":

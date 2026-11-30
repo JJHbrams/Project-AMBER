@@ -36,7 +36,9 @@ param(
     # setup.exe(Inno) 의 addons 페이지에서 넘어온다. -Addons 는 콤마로 이어붙인
     # 단일 문자열("a,b,c")로 오거나 배열 원소 여러 개로 올 수 있어 둘 다 받는다.
     [string[]]$Addons = @(),
-    [string]$AddonPayloadRoot = ""
+    [string]$AddonPayloadRoot = "",
+    # setup.exe 가 onedir 브리지를 {InstallDir}\bridge\<BridgeVersion>\ 에 깔았다.
+    [string]$BridgeVersion = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -481,14 +483,46 @@ if (Get-Command agy -ErrorAction SilentlyContinue) {
 }
 # Stable server key preserves native MCP hook references for both providers.
 Write-Step "MCP recovery bridge (Claude and Codex)"
-$BridgeExe = Join-Path (Split-Path $DistExe) 'engram-mcp-bridge.exe'
-if (-not (Test-Path $BridgeExe)) { Write-Warn 'MCP bridge executable missing'; Exit-Configure 1 }
+# onedir 브리지는 버전별 폴더({InstallDir}\bridge\<version>\)에 있다. 설치마다 경로가 바뀌므로
+# 등록은 항상 이 설치의 폴더를 가리키게 다시 쓴다. 폴더가 없으면(개발 dist) 산출물 안의 bridge\ 를 쓴다.
+$BridgeExe = $null
+$BridgeCandidates = @()
+if ($BridgeVersion) { $BridgeCandidates += (Join-Path $InstallDir "bridge\$BridgeVersion\engram-mcp-bridge.exe") }
+$BridgeCandidates += (Join-Path (Split-Path $DistExe) 'bridge\engram-mcp-bridge.exe')
+foreach ($BridgeCandidate in $BridgeCandidates) {
+    if (Test-Path -LiteralPath $BridgeCandidate -PathType Leaf) { $BridgeExe = $BridgeCandidate; break }
+}
+if (-not $BridgeExe) { Write-Warn 'MCP bridge executable missing'; Exit-Configure 1 }
 $BridgeDiscovery = Join-Path $env:USERPROFILE '.engram/overlay-state-api-v1.json'
-& $BridgeExe --install --auto-home --command $BridgeExe `
-    "--arg=--upstream-url" "--arg=$mcpUrl" `
-    "--arg=--state-url" "--arg=http://127.0.0.1:17384/state/mcp/events" `
-    "--arg=--discovery-file" "--arg=$BridgeDiscovery"
+$BridgeCommonArgs = @(
+    "--arg=--upstream-url", "--arg=$mcpUrl",
+    "--arg=--state-url", "--arg=http://127.0.0.1:17384/state/mcp/events",
+    "--arg=--discovery-file", "--arg=$BridgeDiscovery"
+)
+& $BridgeExe --install --auto-home --command $BridgeExe @BridgeCommonArgs
 if ($LASTEXITCODE -ne 0) { Write-Warn 'MCP bridge registration failed'; Exit-Configure 1 }
+
+# 사용자가 opt-in 한 추가 Claude 설정 파일(예: 개발 체크아웃의 .mcp.json)도 같은 브리지로 갱신한다.
+# ~/.engram/bridge-extra-configs.json : 설정 파일 경로의 JSON 배열. 없는 파일은 만들지 않는다.
+$BridgeExtraList = Join-Path $ShimDir 'bridge-extra-configs.json'
+if (Test-Path -LiteralPath $BridgeExtraList -PathType Leaf) {
+    try {
+        $extraPaths = @(Get-Content -LiteralPath $BridgeExtraList -Raw -Encoding UTF8 | ConvertFrom-Json) |
+            ForEach-Object { $_ } | Where-Object { $_ -is [string] -and $_.Trim() } | Select-Object -Unique
+    } catch {
+        Write-Warn "bridge-extra-configs.json 을 읽지 못해 건너뜁니다: $($_.Exception.Message)"
+        $extraPaths = @()
+    }
+    foreach ($extraPath in @($extraPaths)) {
+        if (-not (Test-Path -LiteralPath $extraPath -PathType Leaf)) {
+            Write-Warn "추가 브리지 설정 파일이 없어 건너뜁니다: $extraPath"
+            continue
+        }
+        & $BridgeExe --install --claude-config $extraPath --command $BridgeExe @BridgeCommonArgs
+        if ($LASTEXITCODE -eq 0) { Write-Ok "추가 브리지 설정 갱신: $extraPath" }
+        else { Write-Warn "추가 브리지 설정 갱신 실패(설치는 계속): $extraPath" }
+    }
+}
 
 # ── 5. .env 템플릿 ───────────────────────────────────────────
 if (-not (Test-Path $EnvFile)) {

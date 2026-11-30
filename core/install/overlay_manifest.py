@@ -22,6 +22,11 @@ SCHEMA_VERSION = 2
 BUILD_KINDS = ("full", "fast-patch")
 EXECUTABLES = ("engram-overlay.exe", "engram-dashboard.exe")
 BRIDGE_EXECUTABLE = "engram-mcp-bridge.exe"
+# The onedir bridge ships as <artifact>/bridge (one self-contained folder). The
+# installer copies it to {app}\bridge\<version>\ and compares bridge.json there to
+# skip an unchanged same-version copy while client sessions are still running it.
+BRIDGE_DIRNAME = "bridge"
+BRIDGE_MANIFEST_NAME = "bridge.json"
 # Files PyInstaller bakes into the executables or collects as non-app payload.
 # Any change here needs the full PyInstaller build.
 ENGINE_FILES = (
@@ -69,6 +74,42 @@ def _hash_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def hash_bridge_tree(bridge_dir: Path) -> str:
+    """Deterministic digest of the bridge folder (every file but bridge.json itself)."""
+    bridge_dir = Path(bridge_dir)
+    digest = hashlib.sha256()
+    for path in sorted(p for p in bridge_dir.rglob("*") if p.is_file()):
+        relative = path.relative_to(bridge_dir).as_posix()
+        if relative == BRIDGE_MANIFEST_NAME:
+            continue
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(_hash_file(path).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def write_bridge_manifest(bridge_dir: Path, version: str) -> Path:
+    """Write ``bridge.json`` (version + tree hash). Content is deterministic."""
+    bridge_dir = Path(bridge_dir)
+    files = sum(
+        1
+        for path in bridge_dir.rglob("*")
+        if path.is_file() and path.relative_to(bridge_dir).as_posix() != BRIDGE_MANIFEST_NAME
+    )
+    path = bridge_dir / BRIDGE_MANIFEST_NAME
+    _write_json_atomic(
+        path,
+        {
+            "schema_version": 1,
+            "version": version,
+            "tree_sha256": hash_bridge_tree(bridge_dir),
+            "files": files,
+        },
+    )
+    return path
 
 
 def _is_allowed(root: Path, path: Path) -> bool:
@@ -317,9 +358,9 @@ def make_manifest(
         artifact_dir = Path(artifact_dir)
         if files:
             digest = app_payload.digest_files(app_payload.internal_dir(artifact_dir), files)
-        bridge_exe = artifact_dir / BRIDGE_EXECUTABLE
-        if bridge_exe.is_file():
-            bridge_sha = _hash_file(bridge_exe)
+        bridge_dir = artifact_dir / BRIDGE_DIRNAME
+        if (bridge_dir / BRIDGE_EXECUTABLE).is_file():
+            bridge_sha = hash_bridge_tree(bridge_dir)
         pe_versions = _pe_versions(artifact_dir)
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -383,19 +424,20 @@ def write_manifest(
         baseline = previous["app"]["inputs"]
         changed = _diff(baseline, split_inputs(input_hashes(root))[1])
         toc = app_payload.resolve_toc(root, previous["app"]["toc"], changed)[0]
-    _write_json_atomic(
-        path,
-        make_manifest(
-            root,
-            model_manifest_path,
-            mode,
-            kind=kind,
-            artifact_dir=artifact_dir,
-            toc=toc,
-            smoke=smoke,
-            previous=previous,
-        ),
+    manifest = make_manifest(
+        root,
+        model_manifest_path,
+        mode,
+        kind=kind,
+        artifact_dir=artifact_dir,
+        toc=toc,
+        smoke=smoke,
+        previous=previous,
     )
+    _write_json_atomic(path, manifest)
+    bridge_dir = artifact_dir / BRIDGE_DIRNAME
+    if (bridge_dir / BRIDGE_EXECUTABLE).is_file():
+        write_bridge_manifest(bridge_dir, str((manifest.get("version") or {}).get("version", "")))
     return path
 
 
@@ -609,8 +651,11 @@ def _plan(root: Path, artifact_dir: Path, model_manifest_path: Path) -> dict[str
     bridge_rebuild = closure_hash != bridge_section.get("closure_hash")
     recorded_bridge = bridge_section.get("sha256") or ""
     if recorded_bridge:
-        bridge_exe = artifact_dir / BRIDGE_EXECUTABLE
-        if not bridge_exe.is_file() or _hash_file(bridge_exe) != recorded_bridge:
+        bridge_dir = artifact_dir / BRIDGE_DIRNAME
+        if (
+            not (bridge_dir / BRIDGE_EXECUTABLE).is_file()
+            or hash_bridge_tree(bridge_dir) != recorded_bridge
+        ):
             bridge_rebuild = True
 
     plan.update(

@@ -72,6 +72,8 @@ from core.memory.store import (
     set_session_journal_provenance,
     session_has_external_journal_eligibility,
     resolve_session_id_by_native,
+    find_open_session_by_native,
+    link_continuation_by_native,
     _NATIVE_SESSION_LOCK,
 )
 from core.identity import add_curiosity, get_pending_curiosities, address_curiosity, dismiss_curiosity
@@ -752,19 +754,9 @@ def _bind_connection_session(connection_key: str, session_id: int) -> None:
 
 def _open_session_for_native(native_session_id: str) -> int:
     """native id 를 가진 열린 세션 id. 조회 전용 — 세션을 만들지 않는다."""
-    native = str(native_session_id or "").strip()
-    if not native:
-        return 0
-    conn = get_connection()
-    try:
-        row = conn.execute(
-            "SELECT id FROM sessions WHERE native_session_id=? AND ended_at IS NULL "
-            "ORDER BY started_at DESC, id DESC LIMIT 1",
-            (native,),
-        ).fetchone()
-    finally:
-        conn.close()
-    return int(row["id"]) if row else 0
+    # 닫힌 세션은 되살리지 않는다(close 는 비가역). 없으면 0 — 호출부가 새로 만들고
+    # _claim_connection_native / resolve_session_id_by_native 가 continued_from 을 잇는다.
+    return find_open_session_by_native(native_session_id) or 0
 
 
 def _session_native_id(session_id: int) -> str:
@@ -799,6 +791,10 @@ def _attach_native_to_session(session_id: int, native_session_id: str) -> bool:
                 return False
             with conn:
                 conn.execute("UPDATE sessions SET native_session_id=? WHERE id=?", (native, session_id))
+            try:
+                link_continuation_by_native(session_id, native)
+            except Exception:
+                logging.getLogger(__name__).warning("continued_from 연결 실패")
             return True
         finally:
             conn.close()
@@ -935,6 +931,10 @@ def _claim_connection_native(connection_key: str, session_id: int, explicit_nati
             if row and not row["ended_at"] and not row["native_session_id"]:
                 with conn:
                     conn.execute("UPDATE sessions SET native_session_id=? WHERE id=?", (native, session_id))
+                try:
+                    link_continuation_by_native(session_id, native)
+                except Exception:
+                    logging.getLogger(__name__).warning("continued_from 연결 실패")
             return session_id
         finally:
             conn.close()
@@ -1137,7 +1137,6 @@ def engram_status() -> dict:
             broker_alive = False
 
     identity = get_identity()
-    from core.graph.semantic.semantic_graph import semantic_status_snapshot
 
     return {
         "stm_mode": stm_mode,
@@ -1146,7 +1145,7 @@ def engram_status() -> dict:
         "db_path": str(Path(get_db_root_dir()) / "engram.db"),
         "identity_name": identity.get("name", "unknown"),
         "scope_key_env": os.environ.get("ENGRAM_SCOPE_KEY", "(none)"),
-        "semantic": semantic_status_snapshot(),
+        "semantic": _semantic_health_snapshot(),
     }
 
 
@@ -1217,11 +1216,9 @@ def _ensure_repo_policy_logged(cwd: str) -> None:
 def _compose_prompt_context_blocking(*args, **kwargs) -> str:
     """compose_prompt_context(async)를 워커 스레드의 자체 루프에서 실행한다.
 
-    내부의 SQLite 조회와 SemanticGraph 호출이 서버 루프를 막지 않는다. SemanticGraph 락은
-    CrossLoopAsyncLock(스레드 락)이라 여러 루프에서 안전하고, stm_promoter 등이 같은 방식으로 쓴다."""
-    from core.graph.semantic import run_sg_coro
-
-    return run_sg_coro(memory_bus.compose_prompt_context(*args, **kwargs))
+    내부의 SQLite 조회가 서버 루프를 막지 않는다. 시맨틱 부분은 워커 프로세스 호출이라
+    (httpx.AsyncClient 는 호출마다 만든다) 어느 루프에서든 안전하다."""
+    return asyncio.run(memory_bus.compose_prompt_context(*args, **kwargs))
 
 
 def _context_notices_sync(ctx, user_query: str, scope_key: str, project_key: str, cwd: str) -> list[str]:
@@ -2574,7 +2571,6 @@ _sync_cancel = threading.Event()  # 워치독이 세트하면 진행 중인 sync
 _sync_start_time: float = 0.0  # 워치독 경과 시간 계산용 (0.0 = 미실행)
 _sync_gate = threading.Event()  # get_context 호출 시 열림 → sync 스케줄 시 닫힘
 _last_sync_completed_at: float = 0.0  # 마지막 성공 sync cooldown 계산용
-_MEMORIES_SYNC_STATE_FILENAME = "memories_sync_state.json"
 _SYNC_STATUS_FILENAME = "sync_status.json"
 _SYNC_STATUS_LOCK = threading.RLock()
 _SYNC_SCHEDULE_LOCK = threading.RLock()
@@ -2606,6 +2602,7 @@ def _empty_sync_status() -> dict:
         "drift": {},
         "stages": {},
         "last_schedule": None,
+        "last_trigger": None,
     }
 
 
@@ -2677,168 +2674,18 @@ def _update_sync_status(**changes) -> dict:
         return _save_sync_status(status)
 
 
-def _memories_sync_state_path() -> str:
-    return os.path.join(get_db_root_dir(), "temp", _MEMORIES_SYNC_STATE_FILENAME)
+def _cancel_sync_run() -> None:
+    """Cancel the running post-session sync here and in the semantic worker.
 
-
-def _load_memories_sync_checkpoint() -> int:
-    path = _memories_sync_state_path()
-    try:
-        with open(path, encoding="utf-8") as f:
-            payload = json.load(f)
-        last_memory_id = int(payload.get("last_memory_id", 0))
-        return max(0, last_memory_id)
-    except FileNotFoundError:
-        return 0
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        logging.getLogger(__name__).warning("memories sync 체크포인트 읽기 실패: %s", path, exc_info=True)
-        return 0
-
-
-def _save_memories_sync_checkpoint(last_memory_id: int) -> None:
-    path = _memories_sync_state_path()
-    _atomic_write_json(
-        path,
-        {
-            "last_memory_id": max(0, int(last_memory_id)),
-            "updated_at": _now_iso(),
-        },
-    )
-
-
-def _sync_memories_incremental(cancel_event: threading.Event | None = None) -> dict:
-    """memories를 체크포인트 기반으로 증분 동기화한다.
-    SemanticGraph는 코루틴이라, 이벤트 루프 없는 이 호출부(백그라운드 스레드) 전체를
-    run_sg_coro로 한 번만 감싼다(행마다 asyncio.run을 반복하지 않도록)."""
-    from core.graph.semantic import get_semantic_graph, run_sg_coro
-
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        checkpoint = _load_memories_sync_checkpoint()
-        return {
-            "status": "skipped",
-            "reason": "semantic_graph_disabled",
-            "processed": 0,
-            "checkpoint_id": checkpoint,
-        }
-
-    return run_sg_coro(_sync_memories_incremental_async(sg, cancel_event))
-
-
-async def _scan_memory_drift(sg) -> dict:
-    conn = get_connection()
-    try:
-        canonical_ids = [int(row[0]) for row in conn.execute("SELECT id FROM memories ORDER BY id").fetchall()]
-    finally:
-        conn.close()
-
-    sqlite_max = max(canonical_ids, default=0)
-    saved_checkpoint = _load_memories_sync_checkpoint()
-    reconciliation = await sg.reconcile_episodes([str(memory_id) for memory_id in canonical_ids], apply=False)
-    embedding_staleness = await sg.embedding_staleness()
-    missing_ids = sorted(int(memory_id) for memory_id in reconciliation.get("missing_ids", []))
-    if int(embedding_staleness.get("episodes", 0)) > 0:
-        effective_checkpoint = 0
-    elif missing_ids:
-        effective_checkpoint = max(0, min(missing_ids) - 1)
-    else:
-        effective_checkpoint = sqlite_max
-    effective_checkpoint = min(effective_checkpoint, sqlite_max)
-    _save_memories_sync_checkpoint(effective_checkpoint)
-    return {
-        "checkpoint_id": effective_checkpoint,
-        "saved_checkpoint_id": saved_checkpoint,
-        "sqlite_max_memory_id": sqlite_max,
-        "kuzu_episode_count": int(reconciliation.get("episode_count_before", 0)),
-        "drift": {
-            "missing_ids": [str(memory_id) for memory_id in reconciliation.get("missing_ids", [])],
-            "stale_ids": [str(memory_id) for memory_id in reconciliation.get("stale_ids", [])],
-            "unlinked_episode_ids": [
-                str(memory_id) for memory_id in reconciliation.get("unlinked_episode_ids", [])
-            ],
-            "embedding_model": embedding_staleness.get("model", ""),
-            "stale_embedding_kg_nodes": int(embedding_staleness.get("kg_nodes", 0)),
-            "stale_embedding_episodes": int(embedding_staleness.get("episodes", 0)),
-        },
-    }
-
-
-async def _sync_memories_incremental_async(
-    sg,
-    cancel_event: threading.Event | None = None,
-    scan_result: dict | None = None,
-) -> dict:
-    batch_size = max(50, int(get_cfg_value("sync.memories_batch_size", 300)))
-    scan = scan_result or await _scan_memory_drift(sg)
-    checkpoint_id = int(scan["checkpoint_id"])
-    last_synced_id = checkpoint_id
-    processed = 0
-
-    conn = get_connection()
-    try:
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                _save_memories_sync_checkpoint(last_synced_id)
-                return {
-                    **scan,
-                    "status": "cancelled",
-                    "processed": processed,
-                    "checkpoint_id": last_synced_id,
-                }
-
-            rows = conn.execute(
-                "SELECT id, session_id, content, keywords, created_at " "FROM memories WHERE id > ? ORDER BY id LIMIT ?",
-                (last_synced_id, batch_size),
-            ).fetchall()
-            if not rows:
-                break
-
-            for row in rows:
-                if cancel_event is not None and cancel_event.is_set():
-                    _save_memories_sync_checkpoint(last_synced_id)
-                    return {
-                        **scan,
-                        "status": "cancelled",
-                        "processed": processed,
-                        "checkpoint_id": last_synced_id,
-                    }
-                row_id = int(row[0] or 0)
-                upserted = await sg.upsert_episode(
-                    episode_id=str(row_id),
-                    content=row[2] or "",
-                    keywords=row[3] or "",
-                    session_id=str(row[1] or ""),
-                    created_at=row[4] or "",
-                )
-                if not upserted:
-                    _save_memories_sync_checkpoint(last_synced_id)
-                    return {
-                        **scan,
-                        "status": "failed",
-                        "processed": processed,
-                        "checkpoint_id": last_synced_id,
-                        "failed_memory_id": row_id,
-                        "error": f"upsert_episode returned False for memory {row_id}",
-                    }
-                if row_id > last_synced_id:
-                    last_synced_id = row_id
-                processed += 1
-
-            if last_synced_id > checkpoint_id:
-                _save_memories_sync_checkpoint(last_synced_id)
-                checkpoint_id = last_synced_id
-
-            if len(rows) < batch_size:
-                break
-    finally:
-        conn.close()
-
-    return {
-        **scan,
-        "status": "success",
-        "processed": processed,
-        "checkpoint_id": last_synced_id,
-    }
+    The local event stops the MCP-side stages; the worker runs the semantic stages, so the
+    same cancel is forwarded under the run id the stages were started with."""
+    _sync_cancel.set()
+    run_id = _active_sync_run_id
+    if run_id:
+        try:
+            get_semantic_client().cancel_sync(run_id)
+        except Exception:
+            logging.getLogger(__name__).warning("워커 sync 취소 전달 실패", exc_info=True)
 
 
 def _sync_watchdog_loop() -> None:
@@ -2860,7 +2707,7 @@ def _sync_watchdog_loop() -> None:
                     elapsed,
                     timeout,
                 )
-                _sync_cancel.set()
+                _cancel_sync_run()
 
 
 _sync_watchdog_thread = threading.Thread(target=_sync_watchdog_loop, daemon=True, name="engram-sync-watchdog")
@@ -2871,8 +2718,41 @@ class _SyncCancelled(Exception):
     pass
 
 
-def _schedule_post_session_sync() -> dict:
-    """close_session 후 vault KG sync → memories sync를 백그라운드에서 순차 실행.
+class _SemanticDeferred(Exception):
+    """The semantic worker was not ready; the run ends as deferred (last_success_at untouched)."""
+
+    def __init__(self, detail: dict) -> None:
+        super().__init__(f"semantic worker not ready: {detail.get('state')}")
+        self.detail = detail
+
+
+def _call_semantic_stage(call, run_id: str | None):
+    """Run one semantic stage on the worker from the sync thread.
+
+    Waits up to sync.semantic_ready_wait_secs for readiness, then raises _SemanticDeferred
+    instead of blocking the run. ``call`` receives (client, cancel_token)."""
+    client = get_semantic_client()
+    deadline = time.monotonic() + max(0.0, float(get_cfg_value("sync.semantic_ready_wait_secs", 60) or 0))
+    while not client.is_ready():
+        if _sync_cancel.is_set():
+            raise _SyncCancelled()
+        if time.monotonic() >= deadline:
+            status = client.status()
+            raise _SemanticDeferred(
+                SemanticNotReady(status["state"], status["retry_after_secs"], status.get("reason", "")).payload()
+            )
+        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+    try:
+        return call(client, run_id or "")
+    except SemanticNotReady as exc:
+        raise _SemanticDeferred(exc.payload()) from exc
+
+
+def _schedule_post_session_sync(*, source: str = "close_session", require_gate: bool = True) -> dict:
+    """vault KG sync → memories sync를 백그라운드에서 순차 실행.
+
+    source: 트리거 출처(close_session/checkpoint/idle). 상태의 last_schedule·last_trigger 에 기록한다.
+    require_gate=False 면 sync gate 를 검사·소비하지 않는다(세션을 닫지 않는 클라이언트용).
 
     프로그래밍 가드 (LLM 지시 미준수와 무관하게 작동):
       1. **sync gate**: get_context/get_context_once가 호출된 세션(오케스트레이터)만 통과.
@@ -2885,12 +2765,12 @@ def _schedule_post_session_sync() -> dict:
     _logger = logging.getLogger(__name__)
 
     def _skip(reason: str) -> dict:
-        _update_sync_status(last_schedule={"scheduled": False, "reason": reason, "at": _now_iso()})
+        _update_sync_status(last_schedule={"scheduled": False, "reason": reason, "at": _now_iso(), "source": source})
         return {"scheduled": False, "reason": reason}
 
     with _SYNC_SCHEDULE_LOCK:
         # 가드 1: sync gate — get_context를 호출한 세션이 아니면 차단
-        if not _sync_gate.is_set():
+        if require_gate and not _sync_gate.is_set():
             _logger.debug("_schedule_post_session_sync: sync gate 닫힘 (get_context 미호출 세션) — 스킵")
             return _skip("gate_closed")
 
@@ -2911,7 +2791,8 @@ def _schedule_post_session_sync() -> dict:
             return _skip("already_running")
 
         # gate 소비와 실행권 설정은 같은 락 안에서 원자적으로 수행한다.
-        _sync_gate.clear()
+        if require_gate:
+            _sync_gate.clear()
         _sync_cancel.clear()
         _post_session_sync_running.set()
         _sync_start_time = time.monotonic()
@@ -2929,7 +2810,14 @@ def _schedule_post_session_sync() -> dict:
                 "last_error_stage": None,
                 "last_error": None,
                 "stages": {},
-                "last_schedule": {"scheduled": True, "reason": "scheduled", "at": _now_iso(), "run_id": run_id},
+                "last_schedule": {
+                    "scheduled": True,
+                    "reason": "scheduled",
+                    "at": _now_iso(),
+                    "run_id": run_id,
+                    "source": source,
+                },
+                "last_trigger": {"source": source, "at": _now_iso(), "run_id": run_id},
             }
         )
 
@@ -2938,7 +2826,6 @@ def _schedule_post_session_sync() -> dict:
         _logger = logging.getLogger(__name__)
         stage_name = None
         files = []
-        sg = None
         scan_result = None
 
         def _run_stage(name: str, operation):
@@ -2965,6 +2852,19 @@ def _schedule_post_session_sync() -> dict:
                     raise _SyncCancelled()
                 if isinstance(result, dict) and result.get("status") == "failed":
                     raise RuntimeError(result.get("error") or f"{name} failed")
+            except _SemanticDeferred as exc:
+                finished_at = _now_iso()
+                stages = dict((_load_sync_status().get("stages") or {}))
+                stages[name] = {
+                    **stages[name],
+                    "status": "deferred",
+                    "finished_at": finished_at,
+                    "duration_ms": round((time.monotonic() - started_clock) * 1000),
+                    "processed": 0,
+                    "detail": exc.detail,
+                }
+                _update_sync_status(stages=stages)
+                raise
             except _SyncCancelled:
                 finished_at = _now_iso()
                 stages = dict((_load_sync_status().get("stages") or {}))
@@ -3025,30 +2925,36 @@ def _schedule_post_session_sync() -> dict:
             def _sqlite_kg_sync():
                 from pathlib import Path
                 from core.graph.knowledge import get_kg
-                from core.graph.knowledge.knowledge_graph import _SYNC_VAULT_LOCK
 
                 docs_dir = Path(get_db_root_dir()) / "docs"
                 if not docs_dir.exists():
                     return {"processed": 0, "detail": "docs directory absent"}
-                kg = get_kg()
-                # 시작 시 전체 재동기화도 kg_sync 와 같은 락 아래서 — 겹치면 서로의 쓰기 락을 기다린다.
-                with _SYNC_VAULT_LOCK:
-                    for vault_file in files:
-                        if _sync_cancel.is_set():
-                            raise _SyncCancelled()
-                        kg.sync_file(vault_file, docs_dir)
-                    kg.resolve_links(docs_dir)
-                    kg.prune_missing(docs_dir)
-                return {"processed": len(files)}
+                # kg_sync·kg-watcher 와 같은 mtime 증분 경로. 예전엔 여기서만 매번 볼트 전체를
+                # sync_file + 전체 링크 재해석해 워치독(240s)에 잘렸고, 뒤 단계(kuzu·episode)가
+                # 2026-09-15 마지막 성공 이후 한 번도 돌지 못했다. 증분은 실 볼트 2,022개에서 2.5~7초.
+                lock_timeout = float(get_cfg_value("sync.kg_lock_timeout_secs", 60))
+                result = get_kg().sync_vault(
+                    docs_dir, lock_timeout=lock_timeout, should_cancel=_sync_cancel.is_set
+                )
+                if result.get("cancelled"):
+                    raise _SyncCancelled()
+                return {
+                    "processed": int(result.get("synced", 0)),
+                    "detail": {
+                        "scanned": len(files),
+                        "synced": result.get("synced", 0),
+                        "skipped": result.get("skipped", 0),
+                        "unchanged": result.get("unchanged", 0),
+                        "pruned": len(result.get("pruned") or []),
+                        # 다른 sync 가 같은 일을 하는 중 — 그쪽이 반영하므로 실패가 아니다.
+                        "busy": bool(result.get("busy")),
+                    },
+                }
 
             _run_stage("sqlite_kg_sync", _sqlite_kg_sync)
 
             def _kuzu_kg_sync():
-                nonlocal sg
-                from core.graph.semantic import get_semantic_graph, run_sg_coro
-
-                sg = get_semantic_graph()
-                result = run_sg_coro(sg.sync_from_kg(cancel_event=_sync_cancel))
+                result = _call_semantic_stage(lambda client, token: client.sync_kg_sync(token), run_id)
                 if result.get("status") == "cancelled":
                     raise _SyncCancelled()
                 if result.get("status") == "skipped":
@@ -3065,9 +2971,7 @@ def _schedule_post_session_sync() -> dict:
 
             def _sqlite_memory_scan():
                 nonlocal scan_result
-                from core.graph.semantic import run_sg_coro
-
-                scan_result = run_sg_coro(_scan_memory_drift(sg))
+                scan_result = _call_semantic_stage(lambda client, token: client.memories_scan_sync(), run_id)
                 _update_sync_status(
                     checkpoint_id=scan_result["checkpoint_id"],
                     sqlite_max_memory_id=scan_result["sqlite_max_memory_id"],
@@ -3082,13 +2986,12 @@ def _schedule_post_session_sync() -> dict:
             _run_stage("sqlite_memory_scan", _sqlite_memory_scan)
 
             def _episode_sync():
-                from core.graph.semantic import run_sg_coro
-
-                result = run_sg_coro(_sync_memories_incremental_async(sg, _sync_cancel, scan_result))
+                result = _call_semantic_stage(
+                    lambda client, token: client.episode_sync_sync(scan_result, token), run_id
+                )
                 if result.get("status") != "success":
                     return result
-                post_scan = run_sg_coro(_scan_memory_drift(sg))
-                result = {**result, "checkpoint_id": post_scan["checkpoint_id"], "post_sync_scan": post_scan}
+                post_scan = result["post_sync_scan"]
                 _update_sync_status(
                     checkpoint_id=post_scan["checkpoint_id"],
                     sqlite_max_memory_id=post_scan["sqlite_max_memory_id"],
@@ -3109,6 +3012,16 @@ def _schedule_post_session_sync() -> dict:
             with _SYNC_SCHEDULE_LOCK:
                 if _active_sync_run_id == run_id:
                     _last_sync_completed_at = time.monotonic()
+        except _SemanticDeferred as exc:
+            # 워커가 준비 전이다: 실패도 성공도 아니다. last_success_at 은 그대로 두어 idle 스레드가 다시 건다.
+            _logger.warning("post_session_sync: 시맨틱 워커 미준비로 보류 (stage=%s, %s)", stage_name, exc.detail.get("state"))
+            _update_sync_status(
+                state="deferred",
+                current_stage=stage_name,
+                finished_at=_now_iso(),
+                last_error_stage=None,
+                last_error=None,
+            )
         except _SyncCancelled:
             _logger.warning("post_session_sync: 워치독 취소 (stage=%s)", stage_name)
             _update_sync_status(
@@ -3154,6 +3067,114 @@ def _schedule_post_session_sync() -> dict:
         )
         return {"scheduled": False, "reason": "thread_start_failed", "run_id": run_id}
     return {"scheduled": True, "reason": "scheduled", "run_id": run_id}
+
+
+# ── 세션을 닫지 않는 클라이언트용 동기화 트리거 ────────────────────────────────
+_SYNC_REQUEST_SOURCES = frozenset({"checkpoint", "idle"})
+_SYNC_STALE_AFTER_DEFAULT = 86400
+_sync_stale_after_secs: float = float(_SYNC_STALE_AFTER_DEFAULT)  # /health 가 디스크 없이 읽는 캐시
+_SYNC_LIVENESS_NAME = "sync"
+_sync_idle_thread: threading.Thread | None = None
+_sync_idle_stop = threading.Event()
+
+
+def _parse_iso_utc(value) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        try:
+            parsed = datetime.fromisoformat(value + "+00:00")
+        except ValueError:
+            return None
+    return parsed
+
+
+def _idle_sync_due(status: dict, now: datetime, cfg: dict) -> bool:
+    """마지막 성공 이후 idle_interval_secs 이상 지났으면 True. 실행 중이면 False.
+
+    성공 기록이 없거나 해석할 수 없으면 한 번도 안 돈 것으로 보고 True.
+    """
+    if (status or {}).get("state") in {"scheduled", "running"}:
+        return False
+    if (status or {}).get("state") == "deferred":
+        # 시맨틱 워커가 준비 전이라 보류된 실행: 간격을 기다리지 않고 다음 점검에서 다시 건다.
+        return True
+    interval = float((cfg or {}).get("idle_interval_secs", 21600))
+    last = _parse_iso_utc((status or {}).get("last_success_at"))
+    if last is None:
+        return True
+    return (now - last).total_seconds() >= interval
+
+
+def _sync_health_fields(sync: dict, now: datetime, stale_after: float) -> dict:
+    """/health 의 sync 요약 추가 필드. 메모리 값만 쓴다(디스크 IO 금지)."""
+    last = _parse_iso_utc(sync.get("last_success_at"))
+    age = None if last is None else max(0.0, (now - last).total_seconds())
+    trigger = sync.get("last_trigger")
+    return {
+        "age_seconds": None if age is None else round(age, 1),
+        "stale": bool(age is not None and age > stale_after),
+        "last_trigger": dict(trigger) if isinstance(trigger, dict) else None,
+    }
+
+
+def _sync_idle_loop(stop: threading.Event) -> None:
+    _logger = logging.getLogger(__name__)
+    initial = float(get_cfg_value("sync.idle_initial_delay_secs", 600))
+    live = None
+    try:
+        from core.observability import liveness as live  # 다른 모듈이 아직 없을 수 있다
+
+        live.register(_SYNC_LIVENESS_NAME, float(get_cfg_value("sync.stale_after_secs", _SYNC_STALE_AFTER_DEFAULT)))
+    except Exception:
+        live = None
+    if stop.wait(initial):
+        return
+    while not stop.is_set():
+        try:
+            if live is not None:
+                live.mark_run(_SYNC_LIVENESS_NAME)
+            cfg = {
+                "idle_interval_secs": get_cfg_value("sync.idle_interval_secs", 21600),
+            }
+            status = _load_sync_status()
+            if _idle_sync_due(status, datetime.now(timezone.utc), cfg):
+                _schedule_post_session_sync(source="idle", require_gate=False)
+            if live is not None:
+                # 예약 직후가 아니라 현재 저장 상태로 판정한다(방금 끝난 성공도 반영).
+                status = _load_sync_status()
+                fields = _sync_health_fields(status, datetime.now(timezone.utc), _sync_stale_after_secs)
+                # liveness 나이를 저장된 last_success_at 에 맞춘다. 프로세스 안 성공만 보면
+                # 재시작마다 나이가 0 부터 다시 세어져 두 달 정체에도 경고가 안 나왔다(2026-11-27).
+                if fields["age_seconds"] is not None:
+                    live.set_last_success_age(_SYNC_LIVENESS_NAME, fields["age_seconds"])
+                live.maybe_warn(_SYNC_LIVENESS_NAME, _logger)
+        except Exception as exc:
+            _logger.exception("sync idle 점검 실패")
+            if live is not None:
+                try:
+                    live.mark_failure(_SYNC_LIVENESS_NAME, exc)
+                except Exception:
+                    pass
+        stop.wait(max(1.0, float(get_cfg_value("sync.idle_check_secs", 300))))
+
+
+def _start_sync_idle_thread() -> threading.Thread | None:
+    """유휴 동기화 타이머를 시작한다(import 시점이 아니라 main() 에서 호출)."""
+    global _sync_idle_thread, _sync_stale_after_secs
+    if _sync_idle_thread is not None and _sync_idle_thread.is_alive():
+        return _sync_idle_thread
+    _sync_stale_after_secs = float(get_cfg_value("sync.stale_after_secs", _SYNC_STALE_AFTER_DEFAULT))
+    _sync_idle_stop.clear()
+    _sync_idle_thread = threading.Thread(
+        target=_sync_idle_loop, args=(_sync_idle_stop,), daemon=True, name="engram-sync-idle"
+    )
+    _sync_idle_thread.start()
+    return _sync_idle_thread
 
 
 def _store_reflection_example(
@@ -3888,7 +3909,7 @@ def engram_get_activities(limit: int = 10) -> list:
 
 
 @engramMCP.tool()
-def engram_consult_engram(question: str, context_query: str = "") -> dict:
+async def engram_consult_engram(question: str, context_query: str = "") -> dict:
     """engram(Copilot CLI 기반 연속체)에게 질문하여 engram 관점의 응답을 받습니다.
     내부적으로 독립 Copilot CLI 세션을 실행해 응답을 가져옵니다.
     Claude Code에서 engram의 독자적 추론이 필요할 때만 사용하세요.
@@ -3897,12 +3918,12 @@ def engram_consult_engram(question: str, context_query: str = "") -> dict:
 
     engram는 Copilot(GPT-4o) 기반이므로 Claude와 다른 관점을 제공할 수 있습니다.
     일반적인 기억/인사이트 조회는 engram_search_memories를 사용하세요."""
-    system_prompt = memory_bus.compose_prompt_context(context_query or question, caller="copilot-cli")
+    system_prompt = await memory_bus.compose_prompt_context(context_query or question, caller="copilot-cli")
 
     messages = [{"role": "user", "content": question}]
 
     try:
-        response = ask_copilot(messages, system_prompt=system_prompt)
+        response = await asyncio.to_thread(ask_copilot, messages, system_prompt=system_prompt)
         return {
             "status": "ok",
             "source": "engram (isolated Copilot CLI)",
@@ -3992,8 +4013,48 @@ def engram_discord_send(channel_id: str, content: str, message_id: str = "") -> 
 
 from core.config.runtime_config import get_db_root_dir as _get_vault_root
 from core.graph.knowledge import get_kg
-from core.graph.semantic import get_semantic_graph
+from core.graph.semantic.client import SemanticNotReady, SemanticOpError, get_semantic_client
 from pathlib import Path as _Path
+
+
+def _semantic_health_snapshot() -> dict:
+    """Worker state for /health and engram_status: the supervisor cache, never any I/O."""
+    status = get_semantic_client().status()
+    state = status["state"]
+    return {
+        "enabled": True if status["model_ready"] else (False if state == "failed" else None),
+        "state": state,
+        "reason": status.get("reason", ""),
+        "retry_after_secs": status.get("retry_after_secs", 0),
+        "db_ready": status.get("db_ready", False),
+        "model_ready": status.get("model_ready", False),
+        "worker": {
+            "pid": status.get("worker_pid", 0),
+            "adopted": status.get("adopted", False),
+            "restarts": status.get("restarts", 0),
+            "queue_depth": status.get("queue_depth", 0),
+            "version": status.get("version", ""),
+        },
+    }
+
+
+async def _enqueue_node_upsert(node: dict, *, force_reembed: bool = False) -> str | None:
+    """Hand the node to the semantic worker. Returns "pending" when it could not be queued.
+
+    The graph is derived from SQLite: a node that is not queued now is filled in by the
+    worker's content-hash scan once it is ready, so the write itself still succeeds."""
+    try:
+        await get_semantic_client().upsert_node(
+            node_id=node["id"],
+            title=node["title"],
+            node_type=node["type"],
+            tags=node.get("tags", []),
+            summary=node["summary"],
+            force_reembed=force_reembed,
+        )
+    except (SemanticNotReady, SemanticOpError):
+        return "pending"
+    return None
 
 
 def _vault() -> _Path:
@@ -4080,22 +4141,17 @@ async def kg_add_note(
 
     # KuzuDB 시맨틱 레이어에도 즉시 반영
     node = kg.get_node(node_id)
-    if node:
-        sg = get_semantic_graph()
-        await sg.upsert_node(
-            node_id=node["id"],
-            title=node["title"],
-            node_type=node["type"],
-            tags=node["tags"],
-            summary=node["summary"],
-        )
+    semantic = await _enqueue_node_upsert(node) if node else None
 
-    return {
+    result = {
         "status": "created",
         "path": str(filepath),
         "id": node_id,
         "title": title,
     }
+    if semantic:
+        result["semantic"] = semantic
+    return result
 
 
 @engramMCP.tool()
@@ -4129,6 +4185,14 @@ def kg_list_nodes(note_type: str = "", tag: str = "", limit: int = 30) -> list:
     )
 
 
+def _semantic_kg_sync(cancel_token: str = "") -> dict:
+    """KG -> Kuzu sync through the semantic worker (plain thread). Never raises on not-ready."""
+    try:
+        return get_semantic_client().sync_kg_sync(cancel_token)
+    except SemanticNotReady as exc:
+        return {"status": "deferred", **exc.payload()}
+
+
 def _kg_sync_impl(verbose: bool = False) -> dict:
     """kg_sync의 실제 동기 구현. asyncio.to_thread로 감싸 이벤트 루프를 막지 않는다.
 
@@ -4144,12 +4208,9 @@ def _kg_sync_impl(verbose: bool = False) -> dict:
 
     sql_result = get_kg().sync_vault(docs_dir)
 
-    # 시맨틱 레이어도 동기화 (자체적으로 content_hash 기반 증분 재임베딩)
-    # _kg_sync_impl은 asyncio.to_thread 워커 안에서 도니 이벤트 루프가 없다 — run_sg_coro로 실행.
-    from core.graph.semantic import run_sg_coro
-
-    sg = get_semantic_graph()
-    semantic_result = run_sg_coro(sg.sync_from_kg())
+    # 시맨틱 레이어도 동기화 (워커가 content_hash 기반 증분 재임베딩). 워커가 준비 전이면
+    # 기다리지 않고 deferred 로 돌려준다 — 파생물이라 다음 sync/드리프트 스캔이 따라잡는다.
+    semantic_result = _semantic_kg_sync()
 
     return {
         "status": "busy" if sql_result.get("busy") else "ok",
@@ -4174,10 +4235,10 @@ async def kg_semantic_search(query: str, top_k: int = 5, threshold: float = 0.30
     - query: 검색할 문장이나 개념
     - top_k: 반환할 최대 노드 수 (기본 5)
     - threshold: 유사도 임계값 0~1 (기본 0.30, 낮을수록 더 많이 반환)"""
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        return [{"error": "SemanticGraph 비활성화 (kuzu 미설치 또는 초기화 실패)"}]
-    return await sg.semantic_search(query, top_k=top_k, threshold=threshold)
+    try:
+        return await get_semantic_client().semantic_search(query, top_k=top_k, threshold=threshold)
+    except SemanticNotReady as exc:
+        return [exc.payload()]
 
 
 @engramMCP.tool()
@@ -4186,10 +4247,10 @@ async def kg_semantic_neighbors(node_id: str, top_k: int = 5) -> list:
     그래프 엣지에 관계없이 내용 유사성 기반으로 연관 개념을 발견할 때 사용하세요.
     - node_id: 기준 노드 id (슬러그)
     - top_k: 반환할 최대 노드 수 (기본 5)"""
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        return [{"error": "SemanticGraph 비활성화"}]
-    return await sg.semantic_neighbors(node_id, top_k=top_k)
+    try:
+        return await get_semantic_client().semantic_neighbors(node_id, top_k=top_k)
+    except SemanticNotReady as exc:
+        return [exc.payload()]
 
 
 @engramMCP.tool()
@@ -4209,46 +4270,10 @@ async def kg_wiki_reminder(
     반환값:
     - wiki_hits: 유사 KGNode 목록 (id, title, type, summary, score)
     - episode_hits: 유사 EpisodeNode 목록 (content, score, created_at)"""
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        return {"status": "disabled", "wiki_hits": [], "episode_hits": []}
-
-    query_vec = await sg.compute_query_embedding(query)
-    if not query_vec:
-        return {"status": "embedding_failed", "wiki_hits": [], "episode_hits": []}
-
-    wiki_hits = await sg.semantic_search(query, top_k=top_k, threshold=threshold, query_vec=query_vec)
-    episode_hits = await search_memory_hits(
-        query,
-        limit=top_k,
-        project_key="",
-        query_vec=query_vec,
-        min_score=threshold,
-        semantic_threshold=threshold,
-    )
-
-    return {
-        "status": "ok",
-        "query": query,
-        "wiki_hits": [
-            {
-                "id": h["id"],
-                "title": h["title"],
-                "type": h["type"],
-                "summary": h["summary"][:150],
-                "score": h["score"],
-            }
-            for h in wiki_hits
-        ],
-        "episode_hits": [
-            {
-                "content": h["content"][:150],
-                "score": h["score"],
-                "created_at": h["created_at"],
-            }
-            for h in episode_hits
-        ],
-    }
+    try:
+        return await get_semantic_client().wiki_reminder(query, top_k=top_k, threshold=threshold)
+    except SemanticNotReady as exc:
+        return {**exc.payload(), "wiki_hits": [], "episode_hits": []}
 
 
 def _is_dangerous_cypher(cypher: str) -> bool:
@@ -4270,10 +4295,10 @@ async def kg_cypher(cypher: str) -> list:
     - cypher: Cypher 쿼리문"""
     if _is_dangerous_cypher(cypher):
         return [{"error": "차단된 쿼리: 필터 없는 전체 삭제 또는 DROP TABLE은 허용되지 않습니다."}]
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        return [{"error": "SemanticGraph 비활성화"}]
-    return await sg.cypher_query(cypher)
+    try:
+        return await get_semantic_client().cypher_query(cypher)
+    except SemanticNotReady as exc:
+        return [exc.payload()]
 
 
 @engramMCP.tool()
@@ -4325,21 +4350,13 @@ async def kg_update_node(node_id: str, summary: str, progress: str = "", open_in
     if not ok:
         return {"error": f"노드를 찾을 수 없음: {node_id}"}
 
-    # 시맨틱 레이어 re-embed
-    sg = get_semantic_graph()
-    if sg.enabled:
-        node = kg.get_node(node_id)
-        if node:
-            await sg.upsert_node(
-                node_id=node["id"],
-                title=node["title"],
-                node_type=node["type"],
-                tags=node.get("tags", []),
-                summary=node["summary"],
-                force_reembed=True,
-            )
-
-    return {"status": "ok", "node_id": node_id, "summary": summary}
+    # 시맨틱 레이어 re-embed (워커 큐에 넣는다. 워커가 준비 전이면 semantic=pending)
+    node = kg.get_node(node_id)
+    semantic = await _enqueue_node_upsert(node, force_reembed=True) if node else None
+    result = {"status": "ok", "node_id": node_id, "summary": summary}
+    if semantic:
+        result["semantic"] = semantic
+    return result
 
 
 @engramMCP.tool()
@@ -4360,19 +4377,10 @@ async def kg_patch_section(node_id: str, heading: str, content: str, create_if_m
         return result
 
     # 시맨틱 레이어 re-embed (본문 변경이 요약/유사도 검색에 영향 줄 수 있음)
-    sg = get_semantic_graph()
-    if sg.enabled:
-        node = kg.get_node(node_id)
-        if node:
-            await sg.upsert_node(
-                node_id=node["id"],
-                title=node["title"],
-                node_type=node["type"],
-                tags=node.get("tags", []),
-                summary=node["summary"],
-                force_reembed=True,
-            )
-
+    node = kg.get_node(node_id)
+    semantic = await _enqueue_node_upsert(node, force_reembed=True) if node else None
+    if semantic:
+        result = {**result, "semantic": semantic}
     return result
 
 
@@ -4394,58 +4402,17 @@ def kg_lint() -> str:
 # KuzuDB single-writer 제약 해소: watcher가 직접 KuzuDB를 열지 않아도 됨.
 
 
-async def _memories_sync_impl(threshold: float | None = None, top_k: int = 3) -> dict:
-    """SQLite memories(LTM) 전체를 KuzuDB EpisodeNode로 동기화하고 KGNode와 시맨틱 연결합니다.
-    memories 테이블의 내용을 임베딩하여 KGNode에 EP_TO_KG 릴레이션으로 연결합니다.
-    - threshold: 시맨틱 유사도 임계값 (생략 시 config의 memory.ep_to_kg.semantic_threshold)
-    - top_k: 에피소드당 연결할 최대 KGNode 수 (기본 3)"""
-    from core.storage.db import get_connection as _get_db_conn
-
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        return {"error": "SemanticGraph 비활성화 — KuzuDB 접근 불가"}
-
-    db_conn = _get_db_conn()
-    rows = db_conn.execute("SELECT id, session_id, content, keywords, created_at FROM memories ORDER BY id").fetchall()
-    db_conn.close()
-
-    total = len(rows)
-    success = 0
-    failed = 0
-    for row in rows:
-        ok = await sg.upsert_episode(
-            episode_id=str(row[0]),
-            content=row[2] or "",
-            keywords=row[3] or "",
-            session_id=str(row[1] or ""),
-            created_at=row[4] or "",
-        )
-        if ok:
-            success += 1
-        else:
-            failed += 1
-
-    # 전체 EP_TO_KG 소급 연결 (upsert_episode 내부 연결 보완)
-    effective_threshold = (
-        float(threshold)
-        if threshold is not None
-        else float(get_cfg_value("memory.ep_to_kg.semantic_threshold", 0.55))
-    )
-    link_result = await sg.sync_all_ep_to_kg(sem_threshold=effective_threshold, top_k=top_k)
-
-    return {
-        "status": "ok",
-        "total": total,
-        "success": success,
-        "failed": failed,
-        "threshold": effective_threshold,
-        "ep_to_kg": link_result,
-    }
-
-
 @engramMCP.tool()
 async def memories_sync(threshold: float | None = None, top_k: int = 3) -> dict:
     """SQLite memories 전체 sync와 persistent health/status 갱신을 함께 수행합니다."""
+    client = get_semantic_client()
+    if not client.is_ready():
+        # 워커가 준비 전이면 상태 파일을 건드리지 않고 바로 알린다 (실패가 아니라 보류).
+        status = client.status()
+        return {
+            "status": "deferred",
+            **SemanticNotReady(status["state"], status["retry_after_secs"], status.get("reason", "")).payload(),
+        }
     run_id = f"manual-{_uuid.uuid4().hex}"
     started_at = _now_iso()
     _update_sync_status(
@@ -4458,12 +4425,9 @@ async def memories_sync(threshold: float | None = None, top_k: int = 3) -> dict:
         last_error=None,
     )
     try:
-        result = await _memories_sync_impl(threshold=threshold, top_k=top_k)
-        if result.get("status") != "ok" or int(result.get("failed", 0) or 0) > 0:
-            raise RuntimeError(f"manual memories sync failed: {result}")
-
-        sg = get_semantic_graph()
-        scan = await _scan_memory_drift(sg)
+        # 업서트·EP_TO_KG 소급 연결·드리프트 스캔은 전부 워커 안에서 돈다(체크포인트도 워커만 쓴다).
+        result = await client.manual_memories_sync(threshold=threshold, top_k=top_k)
+        scan = result.pop("sync_status")
         finished_at = _now_iso()
         _update_sync_status(
             state="success",
@@ -4489,26 +4453,14 @@ async def memories_sync(threshold: float | None = None, top_k: int = 3) -> dict:
         raise
 
 
-async def _reconcile_memories(apply: bool = False) -> dict:
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        raise RuntimeError("SemanticGraph 비활성화 — KuzuDB 접근 불가")
-
-    def _load_canonical_ids() -> list[str]:
-        db_conn = get_connection()
-        try:
-            return [str(row[0]) for row in db_conn.execute("SELECT id FROM memories").fetchall()]
-        finally:
-            db_conn.close()
-
-    return await sg.reconcile_episodes(_load_canonical_ids, apply=apply)
-
-
 @engramMCP.tool()
 async def memories_reconcile(apply: bool = False) -> dict:
     """SQLite memories를 기준으로 EpisodeNode 무결성을 점검합니다.
     기본 dry-run이며 apply=True일 때만 stale EpisodeNode를 삭제합니다."""
-    return await _reconcile_memories(apply=apply)
+    try:
+        return await get_semantic_client().reconcile(apply=apply)
+    except SemanticNotReady as exc:
+        return {"status": "deferred", **exc.payload()}
 
 
 @engramMCP.custom_route("/kg_sync", methods=["POST"])
@@ -4532,10 +4484,32 @@ async def _http_memories_sync(request) -> "Response":
     return JSONResponse(result)
 
 
+@engramMCP.custom_route("/sync/request", methods=["POST"])
+async def _http_sync_request(request) -> "Response":
+    """세션을 닫지 않는 클라이언트가 post-session sync 를 요청한다(로컬 리스너 전용).
+
+    예약만 하고 즉시 응답한다. 쿨다운·단일 실행 가드는 그대로 적용된다.
+    """
+    from starlette.responses import JSONResponse
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    source = body.get("source") if isinstance(body, dict) else None
+    if source not in _SYNC_REQUEST_SOURCES:
+        return JSONResponse(
+            {"scheduled": False, "reason": "invalid_source", "allowed": sorted(_SYNC_REQUEST_SOURCES)},
+            status_code=400,
+        )
+    result = await asyncio.to_thread(_schedule_post_session_sync, source=source, require_gate=False)
+    return JSONResponse(result)
+
+
 @engramMCP.custom_route("/health", methods=["GET"])
 async def _http_health(request) -> "Response":
     from starlette.responses import JSONResponse
-    from core.graph.semantic.semantic_graph import semantic_status_snapshot
+    from core.install.model_manifest import bundled_model_check_summary
 
     # _SYNC_STATUS 는 _save_sync_status 가 새 dict 로 통째 교체하므로 락 없이 읽어도 일관된다.
     # 락을 잡으면 sync 워커가 파일 쓰기(fsync) 중일 때 /health 가 거기서 대기한다.
@@ -4551,7 +4525,8 @@ async def _http_health(request) -> "Response":
             "source_root": os.environ.get("ENGRAM_RUNTIME_SOURCE_ROOT", ""),
             # Embedding model availability; enabled=false carries the reason so a
             # missing/corrupt bundled model is visible instead of silently empty.
-            "semantic": semantic_status_snapshot(),
+            # 번들 검사는 캐시만 읽는다(디스크 IO 는 기동 시 prime 스레드가 1회 수행).
+            "semantic": {**_semantic_health_snapshot(), "bundle_check": bundled_model_check_summary()},
             "sync": {
                 "state": sync["state"],
                 "run_id": sync["run_id"],
@@ -4561,6 +4536,7 @@ async def _http_health(request) -> "Response":
                 "last_error_stage": sync["last_error_stage"],
                 "checkpoint_id": sync["checkpoint_id"],
                 "sqlite_max_memory_id": sync["sqlite_max_memory_id"],
+                **_sync_health_fields(sync, datetime.now(timezone.utc), _sync_stale_after_secs),
                 "drift": {
                     "missing_count": len(drift.get("missing_ids", [])),
                     "stale_count": len(drift.get("stale_ids", [])),
@@ -4583,28 +4559,22 @@ async def _http_sync_status(request) -> "Response":
 # KuzuDB single-writer 제약: MCP server가 유일한 소유자이므로 충돌 없음.
 
 
+def _sg_not_ready_response(exc: SemanticNotReady) -> "Response":
+    """/api/sg/* while the worker is not ready: 503 with the state, never a wait."""
+    from starlette.responses import JSONResponse
+
+    return JSONResponse({"enabled": None, **exc.payload()}, status_code=503)
+
+
 @engramMCP.custom_route("/api/sg/stats", methods=["GET"])
 async def _http_sg_stats(request) -> "Response":
     """SemanticGraph 통계: 노드·에피소드·엣지 카운트."""
     from starlette.responses import JSONResponse
 
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        return JSONResponse({"enabled": False, "kg_nodes": 0, "episode_nodes": 0, "ep_to_kg": 0})
     try:
-        kg_nodes = await sg.count("MATCH (n:KGNode) RETURN count(n)")
-        episode_nodes = await sg.count("MATCH (e:EpisodeNode) RETURN count(e)")
-        ep_to_kg = await sg.count("MATCH ()-[r:EP_TO_KG]->() RETURN count(r)")
-        kg_edges = await sg.count("MATCH ()-[r:KG_EDGE]->() RETURN count(r)")
-        return JSONResponse(
-            {
-                "enabled": True,
-                "kg_nodes": kg_nodes,
-                "episode_nodes": episode_nodes,
-                "ep_to_kg": ep_to_kg,
-                "kg_edges": kg_edges,
-            }
-        )
+        return JSONResponse(await get_semantic_client().sg_stats())
+    except SemanticNotReady as exc:
+        return _sg_not_ready_response(exc)
     except Exception as exc:
         return JSONResponse({"enabled": True, "error": str(exc)})
 
@@ -4612,62 +4582,13 @@ async def _http_sg_stats(request) -> "Response":
 @engramMCP.custom_route("/api/sg/graph", methods=["GET"])
 async def _http_sg_graph(request) -> "Response":
     """KGNode 목록, KG_EDGE 목록, EpisodeNode 목록, EP_TO_KG 목록을 한 번에 반환.
-    Dashboard가 그래프를 렌더링할 때 사용한다."""
+    Dashboard가 그래프를 렌더링할 때 사용한다. 쿼리는 워커가 실행한다(ops.sg_graph)."""
     from starlette.responses import JSONResponse
 
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        return JSONResponse({"enabled": False, "kg_nodes": [], "kg_edges": [], "ep_nodes": [], "ep_edges": []})
     try:
-        # cypher_query는 컬럼명을 그대로 dict 키로 쓰므로 AS로 원하는 키 이름을 명시한다.
-        # from/to는 예약어 충돌 우려가 있어 별도 이름으로 받고 파이썬에서 리매핑한다.
-        kg_nodes = await sg.cypher_query(
-            "MATCH (n:KGNode) RETURN n.id AS id, n.title AS title, n.type AS type, "
-            "n.tags AS tags, n.summary AS summary"
-        )
-        kg_edges_raw = await sg.cypher_query(
-            "MATCH (a:KGNode)-[r:KG_EDGE]->(b:KGNode) "
-            "RETURN a.id AS from_id, b.id AS to_id, r.rel_type AS rel_type, r.weight AS weight"
-        )
-        kg_edges = [
-            {"from": r.get("from_id"), "to": r.get("to_id"), "rel_type": r.get("rel_type"), "weight": r.get("weight")}
-            for r in kg_edges_raw
-        ]
-        ep_nodes = await sg.cypher_query(
-            "MATCH (e:EpisodeNode) RETURN e.id AS id, e.content AS content, e.keywords AS keywords, "
-            "e.session_id AS session_id, e.created_at AS created_at"
-        )
-        ep_edges_raw = await sg.cypher_query(
-            "MATCH (e:EpisodeNode)-[r:EP_TO_KG]->(k:KGNode) "
-            "RETURN e.id AS from_id, k.id AS to_id, r.rel_type AS rel_type, "
-            "r.weight AS weight, r.keywords AS keywords, r.score AS score, "
-            "r.method AS method, r.model AS model, r.version AS version, "
-            "r.created_at AS created_at"
-        )
-        ep_edges = [
-            {
-                "from": r.get("from_id"),
-                "to": r.get("to_id"),
-                "rel_type": r.get("rel_type"),
-                "weight": r.get("weight"),
-                "keywords": r.get("keywords"),
-                "score": r.get("score"),
-                "method": r.get("method"),
-                "model": r.get("model"),
-                "version": r.get("version"),
-                "created_at": r.get("created_at"),
-            }
-            for r in ep_edges_raw
-        ]
-        return JSONResponse(
-            {
-                "enabled": True,
-                "kg_nodes": kg_nodes,
-                "kg_edges": kg_edges,
-                "ep_nodes": ep_nodes,
-                "ep_edges": ep_edges,
-            }
-        )
+        return JSONResponse(await get_semantic_client().sg_graph())
+    except SemanticNotReady as exc:
+        return _sg_not_ready_response(exc)
     except Exception as exc:
         return JSONResponse({"enabled": True, "error": str(exc), "kg_nodes": [], "kg_edges": [], "ep_nodes": [], "ep_edges": []})
 
@@ -4686,10 +4607,10 @@ async def _http_sg_search(request) -> "Response":
     threshold = float(body.get("threshold", 0.30))
     if not q:
         return JSONResponse({"error": "q required"}, status_code=400)
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        return JSONResponse({"enabled": False, "results": []})
-    results = await sg.semantic_search(q, top_k=top_k, threshold=threshold)
+    try:
+        results = await get_semantic_client().semantic_search(q, top_k=top_k, threshold=threshold)
+    except SemanticNotReady as exc:
+        return _sg_not_ready_response(exc)
     return JSONResponse({"enabled": True, "results": results})
 
 
@@ -4706,10 +4627,10 @@ async def _http_sg_neighbors(request) -> "Response":
     top_k = int(body.get("top_k", 8))
     if not node_id:
         return JSONResponse({"error": "node_id required"}, status_code=400)
-    sg = get_semantic_graph()
-    if not sg.enabled:
-        return JSONResponse({"enabled": False, "results": []})
-    results = await sg.semantic_neighbors(node_id, top_k=top_k)
+    try:
+        results = await get_semantic_client().semantic_neighbors(node_id, top_k=top_k)
+    except SemanticNotReady as exc:
+        return _sg_not_ready_response(exc)
     return JSONResponse({"enabled": True, "results": results})
 
 
@@ -5104,9 +5025,23 @@ class _EngramUvicornServer(uvicorn.Server):
         await super().shutdown(sockets=sockets)
 
 
+def _start_semantic_worker_supervision() -> None:
+    """Spawn (or adopt) the semantic worker and keep it supervised (issue #18).
+
+    This process never opens Kuzu or loads the embedding model: every semantic call goes to
+    the worker, and until it is ready those calls answer "not ready" immediately. The same
+    code path serves the Windows overlay and the Docker server (engram_service -> main)."""
+    if str(get_cfg_value("semantic_graph.worker.enabled", True)).lower() in ("false", "0", "no"):
+        logging.getLogger(__name__).warning("semantic worker disabled by config; semantic features stay unavailable")
+        return
+    from core.graph.semantic.supervisor import start_supervisor
+
+    start_supervisor()
+
+
 def main(argv=None):
-    # 서버 시작 시 임베딩 모델 선로딩을 하지 않는다.
-    # SentenceTransformer는 시맨틱 기능이 실제 호출될 때 1회 로드된다.
+    # 이 프로세스는 임베딩 모델을 로드하지 않는다. 시맨틱 기능은 semantic-worker 프로세스가
+    # 소유하고(DB 열기 + 모델 선로딩), 여기서는 감독만 한다.
     import argparse
 
     parser = argparse.ArgumentParser(description="Engram MCP Server")
@@ -5164,6 +5099,11 @@ def main(argv=None):
         _nonblocking_stdio.install()
         _nonblocking_stdio.replace_rich_handlers()
 
+        # 번들 모델 검사를 데몬 스레드에서 1회 미리 수행해 /health 가 디스크를 읽지 않게 한다.
+        from core.install.model_manifest import prime_bundled_model_check
+
+        prime_bundled_model_check()
+
     if args.transport in {"sse", "streamable-http"}:
         _validate_http_listener_args(parser, args)
     if args.transport != "streamable-http" and args.remote_port:
@@ -5175,6 +5115,8 @@ def main(argv=None):
             print("[engram] Windows proactor event loop policy enabled for HTTP transport", file=sys.stderr)
         except Exception as exc:
             print(f"[engram] event loop policy setup failed: {exc}", file=sys.stderr)
+
+    _start_semantic_worker_supervision()
 
     if args.transport == "stdio":
         # stdio/sse 는 run() 이 곧 서빙이다 - 기동 완료로 보고 스택 덤프를 해제한다.
@@ -5232,6 +5174,7 @@ def main(argv=None):
 
         _startup_trace.mark("sockets_bound")
         _load_sync_status()  # /health 가 첫 호출에서 파일/락을 건드리지 않게 미리 적재한다
+        _start_sync_idle_thread()
         server = _EngramUvicornServer(
             uvicorn.Config(app, log_level=engramMCP.settings.log_level.lower())
         )

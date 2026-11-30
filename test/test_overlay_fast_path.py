@@ -112,7 +112,10 @@ class Project:
         (self.artifact / "_internal").mkdir(parents=True)
         (self.artifact / "engram-overlay.exe").write_bytes(b"exe")
         (self.artifact / "engram-dashboard.exe").write_bytes(b"exe")
-        (self.artifact / "engram-mcp-bridge.exe").write_bytes(b"bridge")
+        # onedir bridge: <artifact>/bridge/{engram-mcp-bridge.exe,_internal/...}
+        (self.artifact / "bridge" / "_internal").mkdir(parents=True)
+        (self.artifact / "bridge" / "engram-mcp-bridge.exe").write_bytes(b"bridge")
+        (self.artifact / "bridge" / "_internal" / "python313.dll").write_bytes(b"dll")
         sources = [e["source"] for e in toc["pure"]] + [e["source"] for e in toc["datas"]]
         app_payload.compile_payload(self.artifact, self.root, toc, sources)
         # The spec bundles the complete model plus a size record (bundle-check.json).
@@ -381,6 +384,48 @@ def test_bridge_closure_change_flags_bridge_rebuild(project):
     assert project.plan()["bridge_rebuild"] is False
 
 
+def test_bridge_manifest_records_version_and_tree_hash(project):
+    bridge = project.artifact / "bridge"
+    info = json.loads((bridge / overlay_manifest.BRIDGE_MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert info["version"] == resolve_version(project.root).version
+    assert info["tree_sha256"] == overlay_manifest.hash_bridge_tree(bridge)
+    assert info["files"] == 2  # exe + _internal/python313.dll (bridge.json itself is excluded)
+    manifest = json.loads((project.artifact / overlay_manifest.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest["bridge"]["sha256"] == info["tree_sha256"]
+    # Deterministic: the installer compares this file's bytes across same-version installs.
+    before = (bridge / overlay_manifest.BRIDGE_MANIFEST_NAME).read_bytes()
+    overlay_manifest.write_bridge_manifest(bridge, info["version"])
+    assert (bridge / overlay_manifest.BRIDGE_MANIFEST_NAME).read_bytes() == before
+
+
+def test_bridge_tree_hash_covers_every_file_and_ignores_bridge_json(project):
+    bridge = project.artifact / "bridge"
+    baseline = overlay_manifest.hash_bridge_tree(bridge)
+    (bridge / overlay_manifest.BRIDGE_MANIFEST_NAME).write_text("{}", encoding="utf-8")
+    assert overlay_manifest.hash_bridge_tree(bridge) == baseline
+    (bridge / "_internal" / "python313.dll").write_bytes(b"patched")
+    assert overlay_manifest.hash_bridge_tree(bridge) != baseline
+
+
+def test_changed_bridge_file_or_missing_bridge_folder_flags_rebuild(project):
+    assert project.plan()["bridge_rebuild"] is False
+    dll = project.artifact / "bridge" / "_internal" / "python313.dll"
+    dll.write_bytes(b"tampered")
+    plan = project.plan()
+    assert plan["build"] == "fast" and plan["bridge_rebuild"] is True
+    dll.write_bytes(b"dll")
+    shutil.rmtree(project.artifact / "bridge")
+    plan = project.plan()
+    assert plan["build"] == "fast" and plan["bridge_rebuild"] is True
+
+
+def test_legacy_single_file_bridge_artifact_is_rebuilt_as_onedir(project):
+    # Pre-onedir artifacts hold <artifact>/engram-mcp-bridge.exe and no bridge folder.
+    shutil.rmtree(project.artifact / "bridge")
+    (project.artifact / "engram-mcp-bridge.exe").write_bytes(b"bridge")
+    assert project.plan()["bridge_rebuild"] is True
+
+
 def test_payload_drift_requires_full_build(project):
     (project.artifact / "_internal" / "core" / "misc.pyc").write_bytes(b"tampered")
     plan = project.plan()
@@ -524,6 +569,35 @@ def test_spec_dumps_app_toc_after_both_analyses():
     assert spec.index("bridge_a = Analysis(") < spec.index("_payload.dump_toc(")
     assert spec.index("_payload.dump_toc(") < spec.index("bridge_exe = EXE(")
     assert "TOC_NAME" in spec
+
+
+def test_bridge_is_onedir_in_its_own_collect():
+    bridge_spec = (ROOT / "engram-mcp-bridge.spec").read_text(encoding="utf-8")
+    overlay_spec = (ROOT / "engram-overlay.spec").read_text(encoding="utf-8")
+    for spec in (bridge_spec, overlay_spec):
+        exe = spec[spec.index("bridge_exe = EXE("):spec.index("bridge_coll = COLLECT(")]
+        assert "exclude_binaries=True" in exe
+        assert "bridge_a.binaries" not in exe and "bridge_a.datas" not in exe
+        coll = spec[spec.index("bridge_coll = COLLECT("):]
+        assert "bridge_exe," in coll and "bridge_a.binaries" in coll and "name='engram-mcp-bridge'" in coll
+    # The overlay COLLECT no longer carries the bridge exe (it would share _internal with it).
+    overlay_coll = overlay_spec[overlay_spec.index(chr(10) + "coll = COLLECT("):]
+    assert "bridge_exe" not in overlay_coll
+
+
+def test_build_overlay_relocates_the_bridge_and_checks_single_process():
+    script = (ROOT / "installer" / "build-overlay.ps1").read_text(encoding="utf-8-sig")
+    assert "Test-BridgeSingleProcess" in script
+    check = (ROOT / "installer" / "check-bridge-single-process.ps1").read_text(encoding="utf-8-sig")
+    assert 'check-bridge-single-process.ps1' in script
+    assert "ParentProcessId = $($process.Id)" in check and "$maxChildren -gt 0" in check
+    assert '"_MEI*"' in check and "mcp-*.dist-info" in check
+    assert 'Join-Path $tempArtifact "bridge"' in script
+    assert "bridge" + chr(92) + "engram-mcp-bridge.exe" in script
+    assert 'Join-Path $fastStage "bridge"' in script
+    assert '"--copy", "engram-mcp-bridge.exe"' not in script
+    # the full build records the bridge smoke result too, not only the fast path
+    assert script.count('Results["bridge"]') >= 2 or script.count('fastResults["bridge"]') >= 1
 
 
 def test_runtime_contract_helpers(tmp_path, monkeypatch):

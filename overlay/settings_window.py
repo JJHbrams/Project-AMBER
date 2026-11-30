@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import shutil
 import secrets
@@ -211,7 +212,7 @@ _PERSONA_DEFAULTS = {
     "directness": 0.5,
 }
 
-# ── Autostart (Startup 폴더 .lnk) ───────────────────────────────────────
+# ── Autostart (HKCU Run 값; Startup .lnk 는 이전 형태) ───────────────────────────────────────
 _STARTUP_DIR = (
     Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
 )
@@ -234,49 +235,151 @@ def _resolve_overlay_target() -> Path | None:
     return None
 
 
+# 호스트 자동 시작은 HKCU Run 값 하나다(installer/joint-startup.ps1 과 같은 이름/형식).
+# Startup 폴더 .lnk 는 윈도우가 건너뛰는 일이 있어 이전 형태(마이그레이션 대상)로만 취급한다.
+_HOST_RUN_NAME = "AMBER (ENGRAM) Host"
+_RUN_KEY_SUBPATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_APPROVED_KEY_SUBPATH = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+_JOINT_STARTUP_RECORD = Path.home() / ".engram" / "joint-startup.json"
+_JOINT_STARTUP_OWNER = "engram-joint-startup-v1"
+
+
+def _winreg():
+    import winreg
+
+    return winreg
+
+
+def _run_key_subpath() -> str:
+    # 테스트 전용 격리(installer/joint-startup.ps1 과 같은 변수). 실제 Run 키는 건드리지 않는다.
+    override = os.environ.get("ENGRAM_TEST_RUN_KEY", "").strip()
+    if override:
+        for prefix in ("HKCU:\\", "HKEY_CURRENT_USER\\"):
+            if override.upper().startswith(prefix.upper()):
+                return override[len(prefix):]
+        return override
+    return _RUN_KEY_SUBPATH
+
+
+def _read_run_value() -> str:
+    reg = _winreg()
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, _run_key_subpath(), 0, reg.KEY_READ) as key:
+            value, _kind = reg.QueryValueEx(key, _HOST_RUN_NAME)
+    except OSError:
+        return ""
+    return str(value or "")
+
+
+def _run_value_user_disabled() -> bool:
+    # 시작 앱 설정에서 끈 항목은 StartupApproved\Run 에 홀수 첫 바이트로 남는다.
+    reg = _winreg()
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, _APPROVED_KEY_SUBPATH, 0, reg.KEY_READ) as key:
+            data, _kind = reg.QueryValueEx(key, _HOST_RUN_NAME)
+    except OSError:
+        return False
+    return isinstance(data, (bytes, bytearray)) and len(data) > 0 and (data[0] & 1) == 1
+
+
+def _clear_user_disabled_marker() -> None:
+    # 설정 창에서 사용자가 명시적으로 켠 경우에만 호출한다(설치기는 이 키를 읽기만 한다).
+    reg = _winreg()
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, _APPROVED_KEY_SUBPATH, 0, reg.KEY_SET_VALUE) as key:
+            reg.DeleteValue(key, _HOST_RUN_NAME)
+    except OSError:
+        pass
+
+
+def _format_host_run_command(executable: Path | str, arguments: str = "") -> str:
+    # joint-startup.ps1 Format-EngramHostRunCommand: 실행 파일만 따옴표, 인자는 그대로 뒤에.
+    # Run 값에는 작업 디렉터리가 없다(.lnk 와 달리) — 설치기도 같은 형식으로 등록한다.
+    command = f'"{executable}"'
+    if arguments:
+        command += " " + arguments
+    return command
+
+
+def _read_joint_record() -> dict | None:
+    try:
+        data = json.loads(_JOINT_STARTUP_RECORD.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get("owner") == _JOINT_STARTUP_OWNER:
+        return data
+    return None
+
+
+def _write_joint_record(host_run: str, host: str, arguments: str) -> None:
+    existing = _read_joint_record() or {}
+    if _JOINT_STARTUP_RECORD.exists() and not existing:
+        return  # 알 수 없는 소유 기록은 보존한다(joint-startup.ps1 과 동일).
+    payload = {
+        "owner": _JOINT_STARTUP_OWNER,
+        "version": 2,
+        "run_name": _HOST_RUN_NAME,
+        "host_run": host_run,
+        "host": host,
+        "arguments": arguments,
+        "external": str(existing.get("external", "")),
+    }
+    _JOINT_STARTUP_RECORD.parent.mkdir(parents=True, exist_ok=True)
+    _JOINT_STARTUP_RECORD.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _remove_startup_links() -> None:
+    for link in (_STARTUP_LINK, _LEGACY_STARTUP_LINK):
+        try:
+            link.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _is_autostart_enabled() -> bool:
+    if _read_run_value():
+        return not _run_value_user_disabled()
+    # Run 값이 없고 이전 형태 .lnk 만 있으면 켜진 것으로 보여 주고, 다음 저장/토글 때 이전한다.
     return _STARTUP_LINK.exists() or _LEGACY_STARTUP_LINK.exists()
 
 
 def _set_autostart(enabled: bool) -> None:
+    reg = _winreg()
     if enabled:
-        # 설치 직후에는 installer가 이미 유효한 바로가기를 만든다. 설정을 저장할
-        # 때마다 이를 재생성하면 PATH용 .cmd가 없는 배포 형태에서 불필요하게 실패한다.
-        if _STARTUP_LINK.exists():
-            try:
-                _LEGACY_STARTUP_LINK.unlink()
-            except FileNotFoundError:
-                pass
-            return
-        target = _resolve_overlay_target()
-        if target is None:
+        current = _read_run_value()
+        record = _read_joint_record()
+        host = ""
+        arguments = ""
+        if record and record.get("host") and Path(str(record["host"])).exists():
+            host = str(record["host"])
+            arguments = str(record.get("arguments", ""))
+        if not host:
+            target = _resolve_overlay_target()
+            host = str(target) if target is not None else ""
+        if not host:
+            if current or _STARTUP_LINK.exists() or _LEGACY_STARTUP_LINK.exists():
+                # 이미 등록돼 있으면 설정을 저장할 때마다 실패시키지 않는다(실행 파일 미탐지 배포 형태).
+                return
             raise RuntimeError("자동 시작에 사용할 AMBER (ENGRAM) 실행 파일을 찾을 수 없습니다.")
-        _STARTUP_DIR.mkdir(parents=True, exist_ok=True)
-        ps = (
-            f"$s = New-Object -ComObject WScript.Shell; "
-            f"$sc = $s.CreateShortcut('{ _STARTUP_LINK }'); "
-            f"$sc.TargetPath = '{ target }'; "
-            f"$sc.WorkingDirectory = '{ target.parent }'; "
-            f"$sc.Description = 'AMBER (ENGRAM) \u2014 Auto Start'; "
-            f"$sc.Save()"
-        )
-        completed = subprocess.run(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
-            capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if completed.returncode != 0 or not _STARTUP_LINK.exists():
-            raise RuntimeError("AMBER (ENGRAM) 자동 시작 바로가기를 만들지 못했습니다.")
-        try:
-            _LEGACY_STARTUP_LINK.unlink()
-        except FileNotFoundError:
-            pass
+        desired = _format_host_run_command(host, arguments)
+        # 설정 창의 명시적 ON 은 시작 앱에서 꺼 둔 표시도 되돌린다.
+        if current != desired or _run_value_user_disabled():
+            _write_joint_record(desired, host, arguments)
+            with reg.CreateKeyEx(reg.HKEY_CURRENT_USER, _run_key_subpath(), 0, reg.KEY_SET_VALUE) as key:
+                reg.SetValueEx(key, _HOST_RUN_NAME, 0, reg.REG_SZ, desired)
+            if _read_run_value() != desired:
+                raise RuntimeError("AMBER (ENGRAM) 자동 시작 Run 값을 기록하지 못했습니다.")
+            _clear_user_disabled_marker()
+        # Run 값이 확정된 뒤에만 .lnk 를 지운다(항목이 0개인 순간도, 둘이 공존하는 상태도 없게).
+        _remove_startup_links()
     else:
-        for link in (_STARTUP_LINK, _LEGACY_STARTUP_LINK):
-            try:
-                link.unlink()
-            except FileNotFoundError:
-                pass
+        try:
+            with reg.OpenKey(reg.HKEY_CURRENT_USER, _run_key_subpath(), 0, reg.KEY_SET_VALUE) as key:
+                reg.DeleteValue(key, _HOST_RUN_NAME)
+        except OSError:
+            pass
+        _remove_startup_links()
+        # joint-startup.json 은 출처 기록으로 남긴다(설치기의 이후 ON 이 변경된 항목을 우리 것으로 오인하지 않도록).
 
 
 _PERSONA_USER_TEMPLATE = """# engram persona 사용자 오버라이드
@@ -2100,7 +2203,7 @@ class _SettingsWindow:
         ).grid(row=1, column=0, columnspan=2, sticky="w", padx=16, pady=(2, 0))
         ttk.Label(
             f,
-            text="Windows Startup 폴더에 바로가기를 추가합니다.",
+            text="로그인 시 호스트를 자동 시작하도록 Windows 시작 항목(Run)에 등록합니다.",
             foreground="gray",
         ).grid(row=2, column=0, columnspan=2, sticky="w", padx=28, pady=(0, 8))
 

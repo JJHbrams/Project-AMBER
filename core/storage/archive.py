@@ -103,6 +103,8 @@ def initialize_archive(db_dir: "str | Path | None" = None) -> None:
                     ON turns(session_id, id);
                 CREATE INDEX IF NOT EXISTS idx_turns_scope_ts
                     ON turns(scope_key, ts);
+                CREATE INDEX IF NOT EXISTS idx_turns_session_ts
+                    ON turns(session_id, ts, id);
                 -- source_uuid UNIQUE 인덱스는 아래 마이그레이션에서 만든다.
                 -- 기존 DB 에는 아직 컬럼이 없어서 여기서 만들면 스크립트가 통째로 깨진다.
 
@@ -322,7 +324,7 @@ def scroll_turns(
         logger.warning("archive: scroll 연결 실패", exc_info=True)
         return []
     try:
-        anchor_sql = "SELECT id, session_id, scope_key FROM turns WHERE id = ?"
+        anchor_sql = "SELECT id, session_id, scope_key, ts FROM turns WHERE id = ?"
         anchor_params: List[Any] = [int(turn_id)]
         if scope_key is not None:
             anchor_sql += " AND scope_key = ?"
@@ -342,17 +344,20 @@ def scroll_turns(
             scope += " AND t.scope_key = ?"
             scope_params.append(scope_key)
 
+        # 발화 시각(ts) 순서가 대화 순서다. id 는 적재 순서라서 복구·재적재로
+        # 뒤늦게 들어온 턴은 id 가 커도 시간상 앞에 있다. ts 가 같으면 id 로 가른다.
+        anchor_ts = anchor["ts"]
         head = conn.execute(
             f"""SELECT t.id, t.session_id, t.scope_key, t.role, t.ts, t.content
-                  FROM turns t WHERE {scope} AND t.id < ?
-              ORDER BY t.id DESC LIMIT ?""",
-            [*scope_params, int(turn_id), before],
+                  FROM turns t WHERE {scope} AND (t.ts, t.id) < (?, ?)
+              ORDER BY t.ts DESC, t.id DESC LIMIT ?""",
+            [*scope_params, anchor_ts, int(turn_id), before],
         ).fetchall()
         tail = conn.execute(
             f"""SELECT t.id, t.session_id, t.scope_key, t.role, t.ts, t.content
-                  FROM turns t WHERE {scope} AND t.id >= ?
-              ORDER BY t.id ASC LIMIT ?""",
-            [*scope_params, int(turn_id), after + 1],
+                  FROM turns t WHERE {scope} AND (t.ts, t.id) >= (?, ?)
+              ORDER BY t.ts ASC, t.id ASC LIMIT ?""",
+            [*scope_params, anchor_ts, int(turn_id), after + 1],
         ).fetchall()
         return [_row_to_turn(r) for r in reversed(head)] + [_row_to_turn(r) for r in tail]
     except sqlite3.Error:

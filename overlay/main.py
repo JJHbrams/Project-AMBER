@@ -995,105 +995,53 @@ class OverlayApp:
         """Claude Code transcript(.jsonl)를 LLM 호출 없이 tail하여 STM에 자동 반영한다.
 
         engram_save_message가 모델의 자발적 tool-call에 의존해 불안정한 문제(MCP 경로)를
-        보완하기 위해, 디스크에 이미 남는 세션 로그를 incremental하게 읽어 user/assistant의
-        최종 텍스트만 룰 기반으로 추출 + 민감정보 마스킹 후 /stm/message로 전달한다.
+        보완하기 위해, 디스크에 이미 남는 세션 로그를 파일별 offset 으로 이어 읽어 user/assistant의
+        최종 텍스트만 룰 기반으로 추출 + 민감정보 마스킹 후 save_messages_batch 로 직접 적재한다.
+        캡처 스레드와 STM 서버는 같은 프로세스라 HTTP 왕복이 필요 없다.
+        감시·offset·백오프는 TranscriptTailer 가 맡고, 이 스레드는 기동과 종료 대기만 한다.
         """
         import time
-        from core.memory.transcript_capture import (
-            find_active_transcript_any,
-            read_new_lines,
-            extract_turn_records,
-            redact_secrets,
-        )
+        from core.memory.store import save_messages_batch
+        from core.memory.transcript_capture import redact_secrets
+        from core.memory.transcript_tailer import TranscriptTailer
 
         time.sleep(5.0)
 
-        # overlay 가 뜬 cwd 의 프로젝트만 보던 것을 전체 프로젝트로 넓힌다 —
-        # 연속체의 기억은 프로젝트별로 나뉘지 않는데 캡처만 한 곳을 보고 있었다.
-        current_path: "Path | None" = None
-        offset = 0
-        poll_interval = 5.0
-        # 파일별 읽기 위치. 세션을 오가도 각자 이어읽어야 놓치지 않는다.
-        offsets: "dict[str, int]" = {}
+        def _sink(records: "list[dict]") -> dict:
+            safe = [dict(rec, text=redact_secrets(rec["text"])) for rec in records]
+            return save_messages_batch(safe, scope_key=CONTINUUM_SCOPE)
 
-        def _post_message(role: str, text: str, request_id: str,
-                          source_uuid: str = "", ts: str = "", cwd: str = "",
-                          native_session_id: str = "") -> bool:
-            """전송 성공 여부를 돌려준다. 실패를 삼키면 offset 만 전진해 턴이 사라진다."""
-            try:
-                port = self._stm_server.port
-                payload = json.dumps({
-                    "scope_key": CONTINUUM_SCOPE,
-                    "role": role,
-                    "content": text,
-                    "request_id": request_id,
-                    "source_uuid": source_uuid,
-                    "source_ts": ts,
-                    "source_cwd": cwd,
-                    "native_session_id": native_session_id,
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/stm/message",
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    resp.read()
-                return True
-            except Exception as exc:
-                log.warning("[stm-capture] /stm/message 전송 실패: %s", exc)
-                return False
+        try:
+            tailer = TranscriptTailer(Path.home() / ".claude", _sink)
+            self._capture_tailer = tailer
+            tailer.start()
+        except Exception as exc:
+            log.error("[stm-capture] tailer 기동 실패: %s", exc)
+            return
 
         while not self._quitting:
-            try:
-                active = find_active_transcript_any()
-                if active is not None and active != current_path:
-                    log.info("[stm-capture] 활성 transcript 전환: %s/%s",
-                             active.parent.name, active.name)
-                    if current_path is not None:
-                        offsets[str(current_path)] = offset
-                    current_path = active
-                    # 전에 읽던 파일이면 그 위치에서 이어 읽는다. 매번 0 으로
-                    # 되돌리면 세션을 오갈 때마다 같은 구간을 다시 적재한다.
-                    offset = offsets.get(str(active), 0)
-
-                if current_path is not None and current_path.exists():
-                    new_offset, lines = read_new_lines(current_path, offset)
-                    records = extract_turn_records(lines)
-                    # 하나라도 전송에 실패하면 offset 을 전진시키지 않는다. 다음 poll 에서
-                    # 같은 구간을 다시 읽고, 이미 들어간 턴은 source_uuid 로 걸러진다.
-                    # 재읽기는 정상 동작이지만 유실은 복구 경로가 없다.
-                    delivered = True
-                    for i, rec in enumerate(records):
-                        safe_text = redact_secrets(rec["text"])
-                        request_id = rec["uuid"] or f"{current_path.name}:{offset}:{i}"
-                        if not _post_message(rec["role"], safe_text, request_id,
-                                             source_uuid=rec["uuid"] or "",
-                                             ts=rec["timestamp"] or "",
-                                             cwd=rec.get("cwd") or "",
-                                             native_session_id=rec.get("session_uuid") or ""):
-                            delivered = False
-                            break
-                    if delivered:
-                        offset = new_offset
-            except Exception as exc:
-                log.warning("[stm-capture] capture loop 오류: %s", exc)
-
-            sleep_left = poll_interval
-            while sleep_left > 0 and not self._quitting:
-                time.sleep(min(0.5, sleep_left))
-                sleep_left -= 0.5
+            time.sleep(0.5)
+        tailer.stop()
 
     def _auto_memory_checkpoint_loop(self) -> None:
         """유휴 세션을 닫지 않고 working/LTM/daily checkpoint를 갱신한다."""
         import time
 
+        from core.config.runtime_config import get_cfg_value
+        from core.observability import liveness
+
+        try:
+            _poll0 = max(30, int(get_cfg_value("memory.auto_checkpoint.poll_seconds", 60)))
+        except Exception:
+            _poll0 = 60
+        liveness.register(
+            "checkpoint",
+            float(get_cfg_value("memory.auto_checkpoint.stale_after_secs", 3 * _poll0)),
+        )
         time.sleep(30.0)
         while not self._quitting:
+            liveness.mark_run("checkpoint")
             try:
-                from core.config.runtime_config import get_cfg_value
-
                 if bool(get_cfg_value("memory.auto_checkpoint.enabled", True)) and not self._bubble_turn_active:
                     from core.graph.semantic import maybe_auto_checkpoint
 
@@ -1116,6 +1064,33 @@ class OverlayApp:
                     )
                     if result.get("status") not in {"skipped", "busy"}:
                         log.info("[auto-checkpoint] %s", result)
+                    if result.get("status") == "failed":
+                        liveness.mark_failure("checkpoint", "maybe_auto_checkpoint failed")
+                    else:
+                        liveness.mark_success("checkpoint")
+                    checkpointed = result.get("status") == "checkpointed" or any(
+                        isinstance(item, dict) and item.get("status") == "checkpointed"
+                        for item in (result.get("checkpoints") or [])
+                    )
+                    if checkpointed:
+                        self._request_sync_async("checkpoint")
+                else:
+                    liveness.mark_success("checkpoint")
+                # 오래 조용한 세션 정리(요약·노트 없음). 체크포인트 성패와 분리한다.
+                try:
+                    if bool(get_cfg_value("memory.idle_close.enabled", True)) and not self._bubble_turn_active:
+                        from core.graph.semantic import maybe_idle_close
+
+                        idle_result = maybe_idle_close(
+                            max_per_run=int(get_cfg_value("memory.idle_close.max_per_run", 200)),
+                            idle_hours=float(get_cfg_value("memory.idle_close.idle_hours", 8)),
+                            empty_hours=float(get_cfg_value("memory.idle_close.empty_hours", 1)),
+                        )
+                        if idle_result.get("closed"):
+                            log.info("[idle-close] %s", idle_result)
+                except Exception as exc:
+                    log.warning("[idle-close] 실패: %s", exc)
+                liveness.maybe_warn("checkpoint", log)
                 poll_seconds = max(
                     30,
                     int(
@@ -1127,12 +1102,40 @@ class OverlayApp:
                 )
             except Exception as exc:
                 log.warning("[auto-checkpoint] loop 실패: %s", exc)
+                liveness.mark_failure("checkpoint", exc)
+                try:
+                    liveness.maybe_warn("checkpoint", log)
+                except Exception:
+                    pass
                 poll_seconds = 60
 
             sleep_left = poll_seconds
             while sleep_left > 0 and not self._quitting:
                 time.sleep(min(0.5, sleep_left))
                 sleep_left -= 0.5
+
+    def _request_sync_async(self, source: str) -> None:
+        """체크포인트가 새로 생겼음을 MCP 서버에 알려 동기화를 재촉한다.
+
+        /sync/request 는 MCP 쪽 라우트다. 데몬 스레드에서 짧은 timeout 으로 부르고,
+        실패는 로그만 남긴다 — 주기 동기화가 따로 있어서 이 알림이 없어도 결국 따라간다.
+        """
+        def _post() -> None:
+            try:
+                mcp_cfg = (load_cfg().get("mcp") or {})
+                port = int(mcp_cfg.get("http_port", MCP_HTTP_PORT) or MCP_HTTP_PORT)
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/sync/request",
+                    data=json.dumps({"source": source}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    resp.read()
+            except Exception as exc:
+                log.warning("[sync-request] %s 알림 실패: %s", source, exc)
+
+        threading.Thread(target=_post, daemon=True, name="overlay-sync-request").start()
 
     def _assign_service_child(self, proc, label: str) -> None:
         """Tie a service child (MCP / kg-watcher / dashboard) to this host's lifetime.
@@ -1226,16 +1229,32 @@ class OverlayApp:
             env["ENGRAM_RUNTIME_SOURCE_ROOT"] = "" if getattr(sys, "frozen", False) else str(PROJECT_ROOT.resolve())
             # overlay 역할 해제 — MCP 서버는 KuzuDB 직접 접근 가능
             env.pop("ENGRAM_RUNTIME_ROLE", None)
+            from core.observability import log_retention
+
+            retention = log_retention.retention_settings(cfg)
+            mcp_max_bytes = int(float(retention["mcp_log_max_mb"]) * log_retention.MB)
+            mcp_backups = int(retention["mcp_log_backups"])
             log_path = Path.home() / ".engram" / "mcp-http.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            # 자식을 띄우기 직전, 상한을 넘은 로그는 회전한다(기존 대형 파일은 .1 로 보존).
+            log_retention.rotate_if_large(log_path, mcp_max_bytes, mcp_backups)
+            # 운영 중에는 MCP 쪽 기록 스레드가 같은 상한으로 copy-truncate 한다.
+            env["ENGRAM_MCP_LOG_PATH"] = str(log_path)
+            env["ENGRAM_MCP_LOG_MAX_BYTES"] = str(mcp_max_bytes)
+            env["ENGRAM_MCP_LOG_BACKUPS"] = str(mcp_backups)
             log_fh = open(str(log_path), "a", encoding="utf-8")
-            proc = subprocess.Popen(
-                cmd,
-                env=env,
-                cwd=cwd,
-                stdout=log_fh,
-                stderr=log_fh,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    cwd=cwd,
+                    stdout=log_fh,
+                    stderr=log_fh,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            finally:
+                # 자식이 핸들을 상속했으므로 overlay 쪽 사본은 닫는다(회전 시 rename 을 막고 핸들이 샌다).
+                log_fh.close()
             self._assign_service_child(proc, "mcp-server")
             log.info("[mcp_http] MCP HTTP 서버 시작 PID=%d port=%d transport=%s", proc.pid, port, transport)
             return proc
@@ -2956,6 +2975,13 @@ class OverlayApp:
         self.chat.kill()
         self.tray.stop()
         keyboard.unhook_all()
+        # transcript 캡처 정지 — observer 를 멈추고 마지막 offset 을 저장한다.
+        try:
+            tailer = getattr(self, "_capture_tailer", None)
+            if tailer is not None:
+                tailer.stop(timeout=3.0)
+        except Exception as e:
+            log.warning("capture tailer stop failed at quit: %s", e)
         # STM → LTM 승격 (최대 15초 대기)
         try:
             from core.graph.semantic import maybe_promote_async
@@ -3008,7 +3034,19 @@ class OverlayApp:
         except Exception:
             pass
 
+    @staticmethod
+    def _start_log_retention() -> None:
+        """기동 시 한 번, 이후 하루 1회 ~/.engram/logs 를 정리하는 백그라운드 스레드를 띄운다."""
+        try:
+            from core.observability import log_retention
+
+            settings = log_retention.retention_settings(load_cfg())
+            log_retention.start_prune_thread(Path.home() / ".engram" / "logs", settings)
+        except Exception:
+            log.warning("[overlay] 로그 정리 스레드 시작 실패", exc_info=True)
+
     def run(self):
+        self._start_log_retention()
         self.root.mainloop()
         if self._quitting:
             self._exit_without_stragglers()

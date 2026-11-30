@@ -26,7 +26,7 @@ from core.context.project_scope import resolve_kg_node_id, resolve_project_key
 from core.memory.daily_checkpoint import append_daily_checkpoint
 from core.observability.activity import log_activity
 from core.graph.knowledge import get_kg
-from .semantic_graph import get_semantic_graph, run_sg_coro
+from .client import SemanticNotReady, SemanticOpError, get_semantic_client
 from core.memory.scope import CONTINUUM_SCOPE
 
 logger = logging.getLogger(__name__)
@@ -208,12 +208,16 @@ def _checkpoint_open_session_locked(
             kg = get_kg()
             if kg.update_node_progress(project_node_id, summary=summary, progress=progress, open_intents=open_intents):
                 node = kg.get_node(project_node_id)
-                sg = get_semantic_graph()
-                if node and sg.enabled:
-                    run_sg_coro(sg.upsert_node(
-                        node_id=node["id"], title=node["title"], node_type=node["type"],
-                        tags=node.get("tags", []), summary=node["summary"], force_reembed=True,
-                    ))
+                if node:
+                    try:
+                        # 워커 큐에 넣는다. 준비 전이면 건너뛴다 — 그래프는 SQLite 의 파생물이라
+                        # 워커의 content_hash 스캔이 나중에 채운다.
+                        get_semantic_client().upsert_node_sync(
+                            node_id=node["id"], title=node["title"], node_type=node["type"],
+                            tags=node.get("tags", []), summary=node["summary"], force_reembed=True,
+                        )
+                    except (SemanticNotReady, SemanticOpError) as exc:
+                        logger.info("checkpoint KG re-embed deferred: %s", exc)
         except Exception:
             logger.exception("checkpoint KG progress update failed: session=%s", session_id)
     upsert_working_memory(scope_key, summary, open_intents=open_intents)
@@ -233,13 +237,29 @@ def _checkpoint_open_session_locked(
     conn = get_connection()
     try:
         with conn:
-            conn.execute(
-                "INSERT INTO session_checkpoints(session_id,last_message_id,checkpoint_id,updated_at) VALUES(?,?,?,datetime('now','localtime')) "
-                "ON CONFLICT(session_id) DO UPDATE SET last_message_id=excluded.last_message_id, checkpoint_id=excluded.checkpoint_id, updated_at=excluded.updated_at",
-                (session_id, last_message_id, checkpoint_id),
-            )
+            # 요약을 만드는 동안 복구 도구가 메시지 id 를 다시 매겼을 수 있다. 그때
+            # last_message_id 는 이 세션에 없거나 다른 행을 가리킨다 — 낡은 워터마크를
+            # 기록하면 새 행들이 영구히 체크포인트에서 빠지거나 중복 요약된다.
+            still_there = conn.execute(
+                "SELECT 1 FROM messages WHERE id=? AND session_id=?", (last_message_id, session_id)
+            ).fetchone()
+            if not still_there:
+                stale = True
+            else:
+                stale = False
+                # 워터마크는 단조 증가일 때만 갱신한다.
+                conn.execute(
+                    "INSERT INTO session_checkpoints(session_id,last_message_id,checkpoint_id,updated_at) VALUES(?,?,?,datetime('now','localtime')) "
+                    "ON CONFLICT(session_id) DO UPDATE SET last_message_id=excluded.last_message_id, checkpoint_id=excluded.checkpoint_id, updated_at=excluded.updated_at "
+                    "WHERE excluded.last_message_id > session_checkpoints.last_message_id",
+                    (session_id, last_message_id, checkpoint_id),
+                )
     finally:
         conn.close()
+    if stale:
+        _finish_checkpoint_claim(session_id, last_message_id, claim_id, "failed")
+        logger.warning("checkpoint watermark stale (messages renumbered): session=%s", session_id)
+        return {"status": "stale", "session_id": session_id}
     _finish_checkpoint_claim(session_id, last_message_id, claim_id, "completed")
     log_activity(actor="auto-checkpoint" if source == "automatic" else "session-summary", project=project_key,
                  action=summary, detail=f"checkpoint={checkpoint_id}; ltm_promoted={promoted}")
@@ -346,18 +366,14 @@ def _get_promotable_messages(scope_key: str, max_minutes: int = 240, session_id:
 def _compute_novelty(msgs: list[dict]) -> float:
     """대화 centroid와 기존 기억 유사도 기반 novelty (0=기존과 유사, 1=새로움).
 
-    호출부(maybe_promote)가 이벤트 루프 없는 스레드(overlay 메인 tkinter 스레드 —
-    bubble 세션 자체 루프는 이 시점엔 이미 join되어 종료된 상태)에서 실행되므로
-    run_sg_coro로 감싼다."""
+    호출부(maybe_promote)는 이벤트 루프 없는 스레드(overlay 메인 tkinter 스레드 등)라
+    워커의 동기 클라이언트로 부른다. overlay 처럼 워커 감독이 없는 프로세스는 곧바로
+    NotReady 가 되어 중립값(0.5)으로 떨어진다(예전의 overlay 역할 비활성과 같다)."""
     try:
         text = " ".join(m["content"][:150] for m in msgs[-8:])
-        sg = get_semantic_graph()
-        if sg.enabled:
-            conv_vec = run_sg_coro(sg.compute_query_embedding(text))
-            results = run_sg_coro(sg.episode_semantic_search(query_vec=conv_vec, top_k=3))
-            if results:
-                max_sim = max(r.get("score", 0.0) for r in results)
-                return _novelty_membership(sg.novelty_distance(max_sim))
+        distance = get_semantic_client().episode_novelty_sync(text).get("distance")
+        if distance is not None:
+            return _novelty_membership(float(distance))
     except Exception as e:
         logger.debug("novelty 계산 실패 (중립 0.5 사용): %s", e)
     return 0.5
@@ -751,6 +767,164 @@ def maybe_auto_checkpoint(
         return {"status": "failed"}
     finally:
         _AUTO_CHECKPOINT_LOCK.release()
+
+
+_IDLE_CLOSE_LOCK = threading.Lock()
+
+
+def _parse_local_ts(value) -> Optional[datetime]:
+    """'YYYY-MM-DD HH:MM:SS' (localtime, naive) 또는 ISO 문자열을 naive datetime 으로."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone().replace(tzinfo=None)
+    return parsed
+
+
+def _transcript_mtime_index(capture_state) -> dict:
+    """CaptureState 가 추적하는 transcript 를 native id 로 찾기 위한 색인.
+
+    Claude 파일명은 <native id>.jsonl, Codex 는 rollout-...-<uuid>.jsonl 이라
+    파일명 전체와 끝 36자(uuid)를 모두 키로 건다.
+    """
+    index: dict[str, list[tuple[str, float]]] = {}
+    with capture_state._lock:
+        entries = list(capture_state.files.items())
+    for path, ent in entries:
+        stem = Path(path).stem
+        recorded = float(ent.get("mtime", 0) or 0) / 1e9
+        for key in {stem, stem[-36:]}:
+            if key:
+                index.setdefault(key, []).append((path, recorded))
+    return index
+
+
+def _transcript_last_mtime(native: str, index: dict) -> Optional[float]:
+    """native id 의 transcript 마지막 수정 시각(epoch 초). CaptureState 가 모르면 None."""
+    hits = index.get(native)
+    if not hits:
+        return None
+    latest = 0.0
+    for path, recorded in hits:
+        try:
+            latest = max(latest, os.stat(path).st_mtime)
+        except OSError:
+            latest = max(latest, recorded)
+    return latest
+
+
+def maybe_idle_close(
+    max_per_run: int = 200,
+    *,
+    scope_key: str | None = None,
+    idle_hours: float = 8.0,
+    empty_hours: float = 1.0,
+    capture_state=None,
+    now: datetime | None = None,
+) -> dict:
+    """오래 조용한 열린 세션을 요약·노트·reflection 없이 닫는다(close_reason='idle').
+
+    규칙: 마지막 활동(MAX(messages.timestamp), 없으면 started_at)이 idle_hours 이상 지났고,
+    CaptureState 가 그 native id 의 transcript 를 추적하면 그 mtime 도 idle_hours 이상 지났을 때.
+    메시지가 0개인 세션은 empty_hours 를 쓴다. 실행 중인 root CLI 가 소유한 세션은 제외한다.
+    ended_at 은 마지막 활동 시각이다(닫은 시각이 아니다).
+    같은 대화가 다시 오면 resolve_session_id_by_native 가 새 세션을 continued_from 으로 잇는다.
+    """
+    if not _IDLE_CLOSE_LOCK.acquire(blocking=False):
+        return {"status": "busy"}
+    try:
+        from core.memory.store import close_idle_session
+
+        now = now or datetime.now()
+        idle_cut = now - timedelta(hours=float(idle_hours))
+        empty_cut = now - timedelta(hours=float(empty_hours))
+        limit = max(1, int(max_per_run))
+        # 가장 느슨한 기준(둘 중 이른 시각의 반대)으로 SQL 에서 1차 거른다.
+        sql_cut = max(idle_cut, empty_cut).strftime("%Y-%m-%d %H:%M:%S")
+
+        conn = get_connection()
+        try:
+            params: list = []
+            scope_sql = ""
+            if scope_key:
+                scope_sql = " AND s.scope_key = ?"
+                params.append(scope_key)
+            rows = conn.execute(
+                f"""SELECT id, native_session_id, started_at, last_ts FROM (
+                        SELECT s.id AS id, s.native_session_id AS native_session_id,
+                               s.started_at AS started_at,
+                               (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id) AS last_ts
+                          FROM sessions s
+                         WHERE s.ended_at IS NULL{scope_sql}
+                           AND NOT EXISTS (
+                               SELECT 1 FROM root_cli_owners r
+                                WHERE r.status IN ('running','launching')
+                                  AND (r.session_id = s.id
+                                       OR (COALESCE(s.root_client_token,'') <> ''
+                                           AND r.client_token = s.root_client_token)))
+                    )
+                    WHERE COALESCE(last_ts, started_at) <= ?
+                    ORDER BY COALESCE(last_ts, started_at) ASC""",
+                (*params, sql_cut),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        if not rows:
+            return {"status": "skipped", "closed": 0}
+
+        if capture_state is None:
+            try:
+                from core.memory.capture_state import CaptureState
+
+                capture_state = CaptureState()
+            except Exception:
+                capture_state = None
+        index = _transcript_mtime_index(capture_state) if capture_state is not None else {}
+
+        closed = 0
+        considered = 0
+        kept_by_transcript = 0
+        for row in rows:
+            if closed >= limit:
+                break
+            has_messages = row["last_ts"] is not None
+            last = _parse_local_ts(row["last_ts"] if has_messages else row["started_at"])
+            if last is None:
+                continue
+            cut = idle_cut if has_messages else empty_cut
+            if last > cut:
+                continue
+            considered += 1
+            native = str(row["native_session_id"] or "").strip()
+            if native and index:
+                mtime = _transcript_last_mtime(native, index)
+                if mtime is not None and datetime.fromtimestamp(mtime) > cut:
+                    kept_by_transcript += 1
+                    continue
+            if close_idle_session(
+                int(row["id"]), "idle", last.strftime("%Y-%m-%d %H:%M:%S"),
+                cutoff=cut.strftime("%Y-%m-%d %H:%M:%S"),
+            ):
+                closed += 1
+        if closed:
+            logger.info("idle close: %d개 세션 종료 (후보 %d, transcript 활성으로 보류 %d)", closed, considered, kept_by_transcript)
+        return {
+            "status": "closed" if closed else "skipped",
+            "closed": closed,
+            "considered": considered,
+            "kept_by_transcript": kept_by_transcript,
+            "remaining": max(0, considered - kept_by_transcript - closed),
+        }
+    except Exception:
+        logger.exception("idle close 실패")
+        return {"status": "failed", "closed": 0}
+    finally:
+        _IDLE_CLOSE_LOCK.release()
 
 
 def maybe_promote_async(scope_key: str = CONTINUUM_SCOPE) -> threading.Thread:
