@@ -41,9 +41,9 @@ AMBER는 설정된 클라이언트에 같은 로컬 프로젝트 기억을 제�
 
 오버레이는 선택된 세션 활동과 대화 UI를 바탕화면에 표시합니다. 표시용 이벤트에는 공개된 상태 메타데이터만 사용하며, 원문 프롬프트·도구 입력·비공개 기억 본문을 외부 오버레이 피드로 전송하지 않습니다.
 
-![AMBER conversation and session-monitor UI preview](../resource/asset/readme/bubble-mode-history-20260912.png)
+![AMBER conversation and session-monitor UI preview](../resource/asset/readme/bubble-monitor-preview.png)
 
-위 화면은 native WebView 캡처에 합성 QA 텍스트를 넣은 UI 미리보기이며, 실제 공급자 대화나 설치 릴리스 검증 자료가 아닙니다. [정제된 provenance](../resource/asset/readme/trickcal-demo-v1.5.15.provenance.json)를 함께 확인하세요.
+위 화면은 native WebView 캡처에 합성 QA 텍스트를 넣은 UI 미리보기이며, 실제 공급자 대화나 설치 릴리스 검증 자료가 아닙니다. 원본 캡처의 커스텀 캐릭터는 지웠습니다. [provenance](../resource/asset/readme/bubble-monitor-preview.provenance.json)를 함께 확인하세요.
 
 ### 오버레이 상태의 의미
 

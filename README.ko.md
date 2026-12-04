@@ -21,16 +21,16 @@ AMBER는 기억·페르소나·지식을 세션과 설정된 AI 도구 사이에
 
 Windows 오버레이는 선택한 세션 활동을 보여 주고, 캐릭터 옆에 간결한 대화 화면을 제공합니다.
 
-<p align="center"><img src="resource/asset/readme/bubble-mode-history-20260912.png" width="850" alt="AMBER 세션 모니터, 컴팩트 대화 말풍선, 캐릭터를 함께 보여 주는 화면." /></p>
+<p align="center"><img src="resource/asset/readme/bubble-monitor-preview.png" width="850" alt="AMBER 세션 모니터와 대화 말풍선, 입력 말풍선을 함께 보여 주는 화면." /></p>
 
-합성 QA 텍스트와 커스텀 캐릭터 아트를 사용한 네이티브 UI 미리보기입니다. [캡처 정보](resource/asset/readme/trickcal-demo-v1.5.15.provenance.json).
+합성 QA 텍스트를 넣은 네이티브 UI 미리보기입니다(세션 모니터와 말풍선). 원본 캡처에 있던 커스텀 캐릭터는 지웠습니다. [캡처 정보](resource/asset/readme/bubble-monitor-preview.provenance.json).
 
 <details>
-<summary>캐릭터 애니메이션 보기</summary>
+<summary>기본 캐릭터 보기</summary>
 
-<p align="center"><img src="resource/asset/readme/native-bolttagu-trickcal-v1.5.15.gif" width="220" alt="AMBER v1.5.15.736에서 촬영한 커스텀 캐릭터 애니메이션" /></p>
+<p align="center"><img src="resource/asset/readme/engram-icon-states.png" width="700" alt="호박색 후드를 쓴 AMBER 기본 캐릭터의 대기·검색·작성·궁금·성공 상태." /></p>
 
-커스텀 아트·매핑과 합성 이벤트로 촬영한 v1.5.15.736 예시입니다. [캡처 정보](resource/asset/readme/trickcal-demo-v1.5.15.provenance.json).
+오버레이에 함께 들어 있는 AMBER 캐릭터의 다섯 가지 상태(대기, 검색, 작성, 궁금, 성공)입니다. 번들에 든 스프라이트 프레임이며 실행 화면 캡처가 아닙니다.
 
 </details>
 
