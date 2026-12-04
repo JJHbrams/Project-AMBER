@@ -48,13 +48,27 @@ Historical v1.5.15.736 capture with custom art and mapping, driven by synthetic 
 2. Open **AMBER (ENGRAM)** from the Start menu and complete local setup.
 3. Start a project session with a configured coding tool. AMBER makes the same local project context available to each supported connection.
 
-The Windows installer is the normal path. It provisions the runtime it needs, so a separate Python or Conda installation is not required for a frozen release.
+The Windows installer is the normal path. It provisions the runtime it needs, so a separate Python or Conda installation is not required for a frozen release. It installs per user (no administrator rights) on 64-bit Windows.
+
+## What the installer sets up
+
+| | |
+|---|---|
+| 🪟 **Desktop overlay** | The character, session monitor and compact conversation bubble. Its menu includes **Check for updates**, which looks up the latest release and can install it. |
+| 🔌 **Local MCP server** | 79 tools: memory (62), knowledge graph (15) and maintenance (2), registered with your coding tools during setup. |
+| 📊 **Dashboard** | A local web view at `http://localhost:8501` of knowledge nodes, memories, directives and semantic search. |
+| 🕸️ **Knowledge wiki** | Markdown notes you can open in Obsidian; edits are picked up into the knowledge graph. |
+| 🧩 **Optional skills** | image-forge, structured-reporting, session-orchestrate and feature-spec. Pick them on the setup's component page. |
+
+<p align="center"><img src="resource/asset/readme/dashboard-overview-v1.5.30.png" width="850" alt="AMBER dashboard overview with knowledge node, edge, memory, directive and curiosity counts, recent memories and active directives." /></p>
+
+Dashboard from a long-running v1.5.30 install: 2,167 knowledge nodes, 16,416 edges and 339 memories. The identity panel is cropped out.
 
 ## Continuity across coding tools
 
-**Claude Code · Codex CLI · GitHub Copilot CLI · compatible MCP clients**
+**Claude Code · Codex CLI · Antigravity · GitHub Copilot CLI · VS Code · compatible MCP clients**
 
-Implement in one configured tool, review in another, and retrieve the same saved project decisions. Available context and lifecycle integration vary by client.
+Setup registers AMBER's local MCP server with these clients. Implement in one configured tool, review in another, and retrieve the same saved project decisions. Available context and lifecycle integration vary by client.
 
 ## Local storage and providers
 
@@ -65,6 +79,7 @@ AMBER stores its working memory and project knowledge locally and retrieves rele
 - [Korean user guide](docs/user-guide.ko.md): overlay, Obsidian knowledge, character mappings, and source setup
 - [Architecture](docs/architecture.md): storage, service, and retrieval boundaries
 - [Character packs](docs/character-packs.md) and [External Overlay Event API](docs/overlay-event-api-v2.md)
+- [Release notes](RELEASE_NOTES.md) and [changelog](CHANGELOG.md)
 - [Issues and feedback](https://github.com/JJHbrams/Project-AMBER/issues/new/choose)
 
 <details>
