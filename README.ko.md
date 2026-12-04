@@ -48,13 +48,27 @@ Windows 오버레이는 선택한 세션 활동을 보여 주고, 캐릭터 옆�
 2. 시작 메뉴에서 <strong>AMBER (ENGRAM)</strong>을 열고 로컬 설정을 마칩니다.
 3. 설정한 코딩 도구로 프로젝트 세션을 시작합니다. 지원되는 연결에는 같은 로컬 프로젝트 맥락이 제공됩니다.
 
-일반 사용자는 Windows 설치 프로그램을 사용하면 됩니다. 설치 파일에 필요한 런타임이 포함되어 있어 Python이나 Conda를 별도로 설치할 필요가 없습니다.
+일반 사용자는 Windows 설치 프로그램을 사용하면 됩니다. 설치 파일에 필요한 런타임이 포함되어 있어 Python이나 Conda를 별도로 설치할 필요가 없습니다. 64비트 Windows에 사용자 단위로 설치되며 관리자 권한이 필요 없습니다.
+
+## 설치하면 생기는 것
+
+| | |
+|---|---|
+| 🪟 **바탕화면 오버레이** | 캐릭터, 세션 모니터, 간결한 대화 말풍선. 메뉴의 **업데이트 확인**이 최신 릴리스를 조회하고 설치까지 진행합니다. |
+| 🔌 **로컬 MCP 서버** | 도구 79개: 기억(62), 지식 그래프(15), 정리(2). 설치할 때 코딩 도구에 등록됩니다. |
+| 📊 **대시보드** | `http://localhost:8501`에서 지식 노드·기억·지시문·의미 검색을 보는 로컬 웹 화면. |
+| 🕸️ **지식 위키** | Obsidian으로 열 수 있는 Markdown 노트. 고친 내용이 지식 그래프에 반영됩니다. |
+| 🧩 **선택 스킬** | image-forge, structured-reporting, session-orchestrate, feature-spec. 설치 프로그램의 구성 요소 화면에서 고릅니다. |
+
+<p align="center"><img src="resource/asset/readme/dashboard-overview-v1.5.30.png" width="850" alt="지식 노드·엣지·기억·지시문·궁금증 수와 최근 기억, 활성 지시문을 보여 주는 AMBER 대시보드." /></p>
+
+오래 써 온 v1.5.30 설치본의 대시보드입니다. 지식 노드 2,167개, 엣지 16,416개, 기억 339개가 쌓여 있습니다. 정체성 영역은 잘라 냈습니다.
 
 ## 코딩 도구 사이의 연속성
 
-**Claude Code · Codex CLI · GitHub Copilot CLI · 호환 MCP 클라이언트**
+**Claude Code · Codex CLI · Antigravity · GitHub Copilot CLI · VS Code · 호환 MCP 클라이언트**
 
-설정한 도구에서 구현하고, 다른 도구에서 검토하며 같은 프로젝트의 저장된 결정을 다시 찾습니다. 제공되는 맥락과 lifecycle 연동 범위는 클라이언트마다 다릅니다.
+설치 과정에서 이 클라이언트들에 AMBER의 로컬 MCP 서버가 등록됩니다. 설정한 도구에서 구현하고, 다른 도구에서 검토하며 같은 프로젝트의 저장된 결정을 다시 찾습니다. 제공되는 맥락과 lifecycle 연동 범위는 클라이언트마다 다릅니다.
 
 ## 로컬 저장소와 공급자
 
@@ -65,6 +79,7 @@ AMBER는 작업 기억과 프로젝트 지식을 로컬에 저장하고 관련 �
 - [한국어 사용자 가이드](docs/user-guide.ko.md): 오버레이, Obsidian 지식, 캐릭터 매핑, 소스 개발 설정
 - [아키텍처](docs/architecture.md): 저장소·서비스·검색 경계
 - [캐릭터 팩](docs/character-packs.md), [외부 오버레이 Event API](docs/overlay-event-api-v2.md)
+- [릴리스 노트](RELEASE_NOTES.md), [변경 기록](CHANGELOG.md)
 - [이슈와 피드백](https://github.com/JJHbrams/Project-AMBER/issues/new/choose)
 
 <details>
