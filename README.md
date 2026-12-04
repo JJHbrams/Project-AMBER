@@ -21,16 +21,16 @@ AMBER is the distribution of **Engram**, a local runtime that carries memory, pe
 
 The Windows overlay can show selected session activity and provide a compact conversation surface beside the character.
 
-<p align="center"><img src="resource/asset/readme/bubble-mode-history-20260912.png" width="850" alt="AMBER session monitor beside a compact conversation bubble and character." /></p>
+<p align="center"><img src="resource/asset/readme/bubble-monitor-preview.png" width="850" alt="AMBER session monitor beside a compact conversation bubble and input bubble." /></p>
 
-Native UI preview with synthetic QA text and custom character art. [Capture details](resource/asset/readme/trickcal-demo-v1.5.15.provenance.json).
+Native UI preview: the session monitor and conversation bubbles with synthetic QA text. The custom character from the original capture has been removed. [Capture details](resource/asset/readme/bubble-monitor-preview.provenance.json).
 
 <details>
-<summary>See the character animation</summary>
+<summary>Meet the bundled character</summary>
 
-<p align="center"><img src="resource/asset/readme/native-bolttagu-trickcal-v1.5.15.gif" width="220" alt="Custom character animation captured from AMBER v1.5.15.736." /></p>
+<p align="center"><img src="resource/asset/readme/engram-icon-states.png" width="700" alt="The bundled AMBER character in an amber hood, shown idle, searching, writing, wondering and celebrating." /></p>
 
-Historical v1.5.15.736 capture with custom art and mapping, driven by synthetic events. [Capture details](resource/asset/readme/trickcal-demo-v1.5.15.provenance.json).
+The AMBER character that ships with the overlay, in five of its states: idle, searching, writing, wondering and success. These are sprite frames from the bundle, not a runtime capture.
 
 </details>
 

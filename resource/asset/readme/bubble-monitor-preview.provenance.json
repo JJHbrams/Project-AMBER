@@ -1,0 +1,33 @@
+{
+  "derived_from": {
+    "file": "bubble-mode-history-20260912.png (removed from this tree, kept in git history)",
+    "sha256": "8dd9f6f3b03c12ae7c04c805f9884341e5b110752bb3e4eca46569273693b754",
+    "source_provenance": "trickcal-demo-v1.5.15.provenance.json (git history)",
+    "summary": "800x500 owned-window composition of the source-native session monitor (three synthetic demo sessions) and native WebView bubbles with synthetic QA text; no provider conversation."
+  },
+  "edit": {
+    "action": "Removed the custom third-party-style character from the lower-left by filling its bounding box with the uniform matte colour",
+    "matte_rgb": [
+      39,
+      39,
+      39
+    ],
+    "filled_box_xyxy": [
+      89,
+      264,
+      228,
+      485
+    ],
+    "redraw": "none; monitor and bubble pixels are unchanged"
+  },
+  "reason": "Character art without cleared redistribution rights was removed from the public README.",
+  "sha256": {
+    "bubble-monitor-preview.png": "e82fb5193499671ffa959b2e2f2b01f025da779aaaf6d1a56389fe938f73b572",
+    "engram-icon-states.png": "f884b672fbc54a16e87c2e6d04267ce379124f9deec2a24970aa18264135bac8"
+  },
+  "character_strip": {
+    "file": "engram-icon-states.png",
+    "source": "resource/character/engram-icon/engram-icon-{idle,searching,writing,wondering,success}.png, first 270px frame of each",
+    "note": "Bundled original AMBER character sprites; an asset sheet, not a runtime capture."
+  }
+}
